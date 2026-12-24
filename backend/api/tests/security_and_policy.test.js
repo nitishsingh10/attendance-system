@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import {
+  encryptAESGCM,
+  decryptAESGCM,
+  signChallengePayload,
+  verifyChallengeSignature,
+  normalizePublicKeyToPem,
+  verifyDeviceSignature,
+} from '../src/services/cryptoService.js';
+import { resolveRoleFromEmail } from '../src/services/googleAuthService.js';
+import { evaluateVerificationPolicy } from '../src/services/riskPolicyService.js';
+import { env } from '../src/config/env.js';
+
+test('AES-256-GCM encrypts and decrypts biometric vectors with tag integrity', () => {
+  const embedding = JSON.stringify([0.123, -0.456, 0.789]);
+  const enc = encryptAESGCM(embedding, env.BIOMETRIC_ENCRYPTION_KEY);
+  const dec = decryptAESGCM(enc, env.BIOMETRIC_ENCRYPTION_KEY);
+  assert.equal(dec, embedding);
+
+  assert.throws(() => {
+    decryptAESGCM({ ...enc, authTag: Buffer.alloc(16).toString('base64') }, env.BIOMETRIC_ENCRYPTION_KEY);
+  });
+});
+
+test('Ed25519 device key normalization and signature verification', () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const spkiPem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
+  const normalized = normalizePublicKeyToPem(spkiPem, 'ed25519');
+
+  const message = 'challenge-1:nonce-abc:session-xyz:1700000000';
+  const signatureBase64 = crypto.sign(null, Buffer.from(message, 'utf8'), privateKey).toString('base64');
+
+  assert.equal(
+    verifyDeviceSignature({
+      publicKeyPem: normalized,
+      keyAlgorithm: 'ed25519',
+      message,
+      signatureBase64,
+    }),
+    true
+  );
+
+  assert.equal(
+    verifyDeviceSignature({
+      publicKeyPem: normalized,
+      keyAlgorithm: 'ed25519',
+      message: `${message}-tampered`,
+      signatureBase64,
+    }),
+    false
+  );
+});
+
+test('HMAC challenge signing detects tampering', () => {
+  const payload = {
+    challengeId: 'c1',
+    sessionId: 's1',
+    studentId: 'u1',
+    nonce: 'n1',
+    keyEpoch: 42,
+  };
+  const sig = signChallengePayload(payload);
+  assert.equal(verifyChallengeSignature(payload, sig), true);
+  assert.equal(verifyChallengeSignature({ ...payload, keyEpoch: 43 }, sig), false);
+});
+
+test('Institutional Google domain role resolution enforces pwioi.com, pw.live, and admin email', () => {
+  assert.equal(resolveRoleFromEmail('connect@nitishsingh.in', { allowOpenTestRoles: false }), 'admin');
+  assert.equal(resolveRoleFromEmail('faculty@pw.live', { allowOpenTestRoles: false }), 'teacher');
+  assert.equal(resolveRoleFromEmail('student@pwioi.com', { allowOpenTestRoles: false }), 'student');
+  assert.throws(() => resolveRoleFromEmail('outsider@gmail.com', { allowOpenTestRoles: false }));
+
+  // Open testing mode allows any verified Google account as student or teacher
+  assert.equal(resolveRoleFromEmail('tester@gmail.com', { allowOpenTestRoles: true }), 'student');
+  assert.equal(
+    resolveRoleFromEmail('tester@gmail.com', { allowOpenTestRoles: true, roleHint: 'teacher' }),
+    'teacher'
+  );
+});
+
+test('Risk policy engine evaluates independent signals properly', () => {
+  const approved = evaluateVerificationPolicy({
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: true,
+    mlResult: {
+      face: { face_detected: true, matched: true, confidence: 0.88 },
+      liveness: { passed: true, score: 0.85, flags: [] },
+      environment: { matched: true, confidence: 0.74 },
+    },
+  });
+  assert.equal(approved.decision, 'approved');
+  assert.equal(approved.riskLevel, 'low');
+
+  const flaggedEnv = evaluateVerificationPolicy({
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: true,
+    mlResult: {
+      face: { face_detected: true, matched: true, confidence: 0.84 },
+      liveness: { passed: true, score: 0.82, flags: [] },
+      environment: { matched: false, confidence: 0.25 },
+    },
+  });
+  assert.equal(flaggedEnv.decision, 'flagged');
+  assert.ok(flaggedEnv.riskFlags.includes('classroom_environment_mismatch'));
+
+  const retry = evaluateVerificationPolicy({
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: false,
+    mlResult: {
+      face: { face_detected: false, matched: false, confidence: 0 },
+      liveness: { passed: false, score: 0, flags: [] },
+      environment: { matched: false, confidence: 0 },
+    },
+  });
+  assert.equal(retry.decision, 'retry_required');
+});

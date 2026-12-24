@@ -1,0 +1,155 @@
+/**
+ * @fileoverview Redis client and cryptographic Stable-QR / Rotating-Challenge state manager.
+ *
+ * How Stable-QR + Rotating-Key works:
+ * - The QR code displayed on the teacher's projector encodes ONLY an immutable session pointer:
+ *   `pwatt://session/<sessionPublicCode>`. Therefore, the QR image pixels never flicker or change.
+ * - Simultaneously, on Redis, the server rotates an unpredictable 256-bit epoch key every
+ *   `keyRotationSeconds` (default 10s).
+ * - When a student scans the static QR on the mobile app, the app requests a live challenge
+ *   from `/api/v1/sessions/:code/challenge`. The backend reads the current active epoch key,
+ *   mints a single-use `challengeId` + `nonce` + randomized active `livenessChallenge`, signs
+ *   it with HMAC-SHA256, and stores it in Redis with a strict TTL (`CHALLENGE_TTL_SECONDS`).
+ * - When the student submits attendance, Redis `GETDEL` atomically consumes the challenge so
+ *   replays are impossible even under concurrent requests.
+ */
+import crypto from 'node:crypto';
+import Redis from 'ioredis';
+import { env } from '../config/env.js';
+import { signChallengePayload, verifyChallengeSignature } from './cryptoService.js';
+import { logger } from '../utils/logger.js';
+
+export const redis = new Redis(env.REDIS_URL, {
+  maxRetriesPerRequest: null, // Required by BullMQ
+  enableReadyCheck: true,
+});
+
+redis.on('error', (err) => {
+  logger.error('Redis connection error', { error: err.message });
+});
+
+const LIVENESS_PROMPTS = ['blink', 'turn_left', 'turn_right', 'smile'];
+
+/**
+ * Returns the active rotating cryptographic key for an attendance session.
+ * Automatically rotates whenever the current epoch window elapses.
+ *
+ * @param {string} sessionId
+ * @param {number} rotationSeconds
+ * @returns {Promise<{ epoch: number, secretKey: string, nextRotationAt: string, secondsUntilRotation: number }>}
+ */
+export async function getOrRotateSessionKey(sessionId, rotationSeconds = env.QR_KEY_ROTATION_SECONDS) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const epoch = Math.floor(nowSec / rotationSeconds);
+  const epochEndSec = (epoch + 1) * rotationSeconds;
+  const secondsUntilRotation = Math.max(1, epochEndSec - nowSec);
+  const redisKey = `qr:session:${sessionId}:epoch:${epoch}`;
+
+  let secretKey = await redis.get(redisKey);
+  if (!secretKey) {
+    const candidate = crypto.randomBytes(32).toString('hex');
+    // NX ensures concurrent viewers in the same epoch get the exact same rotating key
+    await redis.set(redisKey, candidate, 'EX', rotationSeconds + 15, 'NX');
+    secretKey = (await redis.get(redisKey)) || candidate;
+  }
+
+  return {
+    epoch,
+    secretKey,
+    nextRotationAt: new Date(epochEndSec * 1000).toISOString(),
+    secondsUntilRotation,
+  };
+}
+
+/**
+ * Issues a short-lived, single-use cryptographic challenge bound to:
+ * (session, current rotating key epoch, student, registered device).
+ */
+export async function issueAttendanceChallenge({ sessionId, studentId, deviceId, rotationSeconds }) {
+  const activeKey = await getOrRotateSessionKey(sessionId, rotationSeconds);
+  const challengeId = crypto.randomUUID();
+  const nonce = crypto.randomBytes(24).toString('base64url');
+  const livenessChallenge = LIVENESS_PROMPTS[crypto.randomInt(0, LIVENESS_PROMPTS.length)];
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + env.CHALLENGE_TTL_SECONDS * 1000;
+
+  // Derive a per-challenge key commitment from the rotating epoch key without leaking the key itself
+  const keyCommitment = crypto
+    .createHmac('sha256', activeKey.secretKey)
+    .update(`${challengeId}:${studentId}:${deviceId}:${nonce}`)
+    .digest('hex');
+
+  const payload = {
+    challengeId,
+    sessionId,
+    studentId,
+    deviceId,
+    keyEpoch: activeKey.epoch,
+    keyCommitment,
+    nonce,
+    livenessChallenge,
+    issuedAt,
+    expiresAt,
+  };
+
+  const serverSignature = signChallengePayload(payload);
+  const storedRecord = JSON.stringify({ ...payload, serverSignature });
+
+  await redis.set(`qr:challenge:${challengeId}`, storedRecord, 'EX', env.CHALLENGE_TTL_SECONDS);
+
+  return {
+    ...payload,
+    serverSignature,
+  };
+}
+
+/**
+ * Atomically consumes and verifies a single-use attendance challenge from Redis.
+ * Prevents replay attacks, cross-student sharing, and expired challenge submissions.
+ *
+ * @returns {Promise<{ valid: boolean, reason?: string, challenge?: object }>}
+ */
+export async function consumeAndVerifyChallenge({
+  challengeId,
+  sessionId,
+  studentId,
+  deviceId,
+  nonce,
+  serverSignature,
+}) {
+  if (!challengeId || !nonce || !serverSignature) {
+    return { valid: false, reason: 'missing_challenge_fields' };
+  }
+
+  const raw = await redis.getdel(`qr:challenge:${challengeId}`);
+  if (!raw) {
+    return { valid: false, reason: 'challenge_expired_or_replayed' };
+  }
+
+  let record;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    return { valid: false, reason: 'corrupt_challenge_record' };
+  }
+
+  if (Date.now() > record.expiresAt) {
+    return { valid: false, reason: 'challenge_expired' };
+  }
+
+  if (
+    record.sessionId !== sessionId ||
+    record.studentId !== studentId ||
+    record.deviceId !== deviceId ||
+    record.nonce !== nonce
+  ) {
+    return { valid: false, reason: 'challenge_binding_mismatch' };
+  }
+
+  const { serverSignature: storedSig, ...payloadWithoutSig } = record;
+  if (storedSig !== serverSignature || !verifyChallengeSignature(payloadWithoutSig, serverSignature)) {
+    return { valid: false, reason: 'invalid_server_challenge_signature' };
+  }
+
+  return { valid: true, challenge: record };
+}

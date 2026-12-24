@@ -1,0 +1,45 @@
+{
+  "expo": {
+    "name": "PW Attendance",
+    "slug": "pw-attendance-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "pwatt",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.pwioi.attendance",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Camera access is required to scan classroom attendance QR codes and perform live facial and classroom verification."
+      }
+    },
+    "android": {
+      "package": "com.pwioi.attendance",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ]
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow PW Attendance to access your camera for QR scanning and biometric verification."
+        }
+      ],
+      "expo-asset",
+      "expo-font"
+    ],
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "b9b69db5-df69-4869-9832-b26b412791c5"
+      }
+    }
+  }
+}

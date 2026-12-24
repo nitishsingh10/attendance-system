@@ -1,0 +1,23 @@
+# Dependencies & Virtualenvs
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Environment Secrets
+.env
+.env.local
+.env.*.local
+
+# Build Artifacts
+.next/
+dist/
+.expo/
+
+# ML Runtime Weights & Classroom Data (keep directory structure, ignore binaries)
+backend/ml-service/data/models/*.onnx
+backend/ml-service/data/classrooms/*/references.json
+
+# OS
+.DS_Store

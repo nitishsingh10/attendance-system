@@ -1,0 +1,86 @@
+"""Pytest suite for internal ML service authentication, environment descriptor isolation, and liveness."""
+
+import base64
+import hashlib
+import hmac
+import time
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.core.config import settings
+from app.services.environment_service import environment_service
+from app.services.liveness_service import liveness_service
+
+
+client = TestClient(app)
+
+
+def _auth_headers() -> dict[str, str]:
+    ts = str(int(time.time() * 1000))
+    sig = hmac.new(
+        settings.ml_internal_secret.encode("utf-8"),
+        ts.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return {"X-ML-Timestamp": ts, "X-ML-Signature": sig}
+
+
+def _encode_png(img: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".png", img)
+    assert ok
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def test_health_endpoint():
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+
+
+def test_internal_auth_blocks_unauthenticated_calls():
+    res = client.post("/v1/face/enroll", json={"images_base64": ["abc"]})
+    assert res.status_code == 401
+
+
+def test_classroom_environment_enroll_and_match_with_face_masking(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "ml_data_dir", tmp_path)
+
+    # Create a distinctive synthetic classroom scene (gradient walls + geometric board)
+    room = np.zeros((256, 256, 3), dtype=np.uint8)
+    room[:, :128] = (210, 180, 140)
+    room[:, 128:] = (45, 95, 50)
+    cv2.rectangle(room, (30, 30), (220, 110), (250, 250, 250), 3)
+
+    b64 = _encode_png(room)
+    res = client.post(
+        "/v1/environment/enroll-classroom",
+        headers=_auth_headers(),
+        json={
+            "classroom_id": "test-room-101",
+            "image_base64": b64,
+            "angle_label": "front-center",
+            "lighting_condition": "daylight",
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total_references"] == 1
+
+    # Verify same scene even when a face region in the center is masked out
+    probe = room.copy()
+    cv2.rectangle(probe, (95, 80), (155, 160), (10, 10, 220), -1)
+    env_res = environment_service.verify_environment(
+        probe, classroom_id="test-room-101", face_bbox=[95, 80, 60, 80]
+    )
+    assert env_res["evaluated"] is True
+    assert env_res["confidence"] >= 0.75
+    assert env_res["matched"] is True
+
+
+def test_liveness_flags_static_identical_frames():
+    frame = np.random.default_rng(42).integers(40, 200, (200, 200, 3), dtype=np.uint8)
+    res = liveness_service.analyze([frame, frame.copy()], [[40, 40, 100, 100], [40, 40, 100, 100]], "blink")
+    assert "static_frame_replay_suspected" in res["flags"]
+    assert res["score"] < 0.65

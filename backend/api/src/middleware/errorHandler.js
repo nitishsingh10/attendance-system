@@ -1,0 +1,54 @@
+/**
+ * @fileoverview Request context and global Express 5 error handling middleware.
+ */
+import crypto from 'node:crypto';
+import { ZodError } from 'zod';
+import { logger } from '../utils/logger.js';
+
+export function attachRequestId(req, res, next) {
+  req.requestId = req.headers['x-request-id'] || crypto.randomUUID();
+  res.setHeader('X-Request-Id', req.requestId);
+  next();
+}
+
+export function notFoundHandler(req, res) {
+  res.status(404).json({
+    error: `Route not found: ${req.method} ${req.originalUrl}`,
+    requestId: req.requestId,
+  });
+}
+
+export function globalErrorHandler(err, req, res, _next) {
+  if (err instanceof ZodError) {
+    return res.status(400).json({
+      error: 'Validation failed',
+      details: err.flatten().fieldErrors,
+      requestId: req.requestId,
+    });
+  }
+
+  // PostgreSQL unique constraint violation (e.g. duplicate attendance submission or roll number)
+  if (err?.code === '23505') {
+    return res.status(409).json({
+      error: err.detail || 'Resource conflict (duplicate entry)',
+      constraint: err.constraint,
+      requestId: req.requestId,
+    });
+  }
+
+  const statusCode = err.statusCode || err.status || 500;
+  if (statusCode >= 500) {
+    logger.error('Unhandled server error', {
+      requestId: req.requestId,
+      method: req.method,
+      path: req.originalUrl,
+      error: err.message,
+      stack: err.stack,
+    });
+  }
+
+  res.status(statusCode).json({
+    error: err.message || 'Internal server error',
+    requestId: req.requestId,
+  });
+}

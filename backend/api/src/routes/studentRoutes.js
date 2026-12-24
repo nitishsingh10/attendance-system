@@ -1,0 +1,819 @@
+/**
+ * @fileoverview Student Routes (@pwioi.com).
+ * - Web & Mobile Read APIs: Course Breakdown attendance dashboard, subject session details, schedule
+ * - Mobile-Only Write APIs: Device key registration, facial enrollment, and cryptographic + biometric attendance submission
+ */
+import express from 'express';
+import { eq, and, desc, asc, inArray } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../db/index.js';
+import {
+  students,
+  batches,
+  batchSubjects,
+  subjects,
+  users,
+  devices,
+  deviceResetRequests,
+  biometricTemplates,
+  attendanceSessions,
+  attendanceRecords,
+  calendarEvents,
+  classrooms,
+} from '../db/schema.js';
+import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
+import {
+  normalizePublicKeyToPem,
+  verifyDeviceSignature,
+  encryptAESGCM,
+  decryptAESGCM,
+} from '../services/cryptoService.js';
+import { consumeAndVerifyChallenge } from '../services/redisService.js';
+import { enrollFaceEmbedding, runVerificationPipeline } from '../services/mlClientService.js';
+import { evaluateVerificationPolicy } from '../services/riskPolicyService.js';
+import { logAudit } from '../services/auditService.js';
+import { env } from '../config/env.js';
+
+const router = express.Router();
+
+router.use(authenticate, requireRole('student'), requireRegistrationCompleted);
+
+/**
+ * GET /api/v1/student/dashboard
+ * Returns real Course Breakdown attendance metrics for the student's batch.
+ * Used by both Student Web Dashboard (read-only) and Mobile App.
+ */
+router.get('/dashboard', async (req, res, next) => {
+  try {
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    if (!studentRow) return res.status(404).json({ error: 'Student profile not found' });
+
+    const batch = await db.query.batches.findFirst({
+      where: eq(batches.id, studentRow.batchId),
+    });
+
+    const allocations = await db
+      .select({
+        batchSubjectId: batchSubjects.id,
+        subjectId: subjects.id,
+        subjectCode: subjects.code,
+        subjectName: subjects.name,
+        credits: subjects.credits,
+        minAttendancePercent: subjects.minAttendancePercent,
+        teacherName: users.fullName,
+      })
+      .from(batchSubjects)
+      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+      .leftJoin(users, eq(batchSubjects.teacherId, users.id))
+      .where(and(eq(batchSubjects.batchId, studentRow.batchId), eq(batchSubjects.isActive, true)))
+      .orderBy(asc(subjects.code));
+
+    if (allocations.length === 0) {
+      return res.json({
+        student: {
+          fullName: req.user.fullName,
+          email: req.user.email,
+          rollNumber: studentRow.rollNumber,
+          batch,
+          faceEnrolled: studentRow.faceEnrolled,
+          alternativeVerificationMode: studentRow.alternativeVerificationMode,
+        },
+        overall: { attended: 0, totalSessions: 0, missed: 0, percentage: 0 },
+        courses: [],
+      });
+    }
+
+    const allocationIds = allocations.map((a) => a.batchSubjectId);
+
+    const sessionsList = await db
+      .select({
+        id: attendanceSessions.id,
+        batchSubjectId: attendanceSessions.batchSubjectId,
+        status: attendanceSessions.status,
+      })
+      .from(attendanceSessions)
+      .where(inArray(attendanceSessions.batchSubjectId, allocationIds));
+
+    const myRecords = await db
+      .select({
+        sessionId: attendanceRecords.sessionId,
+        status: attendanceRecords.status,
+      })
+      .from(attendanceRecords)
+      .where(eq(attendanceRecords.studentId, req.user.id));
+
+    const recordBySession = new Map(myRecords.map((r) => [r.sessionId, r.status]));
+
+    let overallAttended = 0;
+    let overallTotal = 0;
+
+    const courses = allocations.map((alloc) => {
+      const subjectSessions = sessionsList.filter((s) => s.batchSubjectId === alloc.batchSubjectId);
+      let attended = 0;
+      let pendingOrFlagged = 0;
+      let countedSessions = 0;
+
+      for (const sess of subjectSessions) {
+        const recStatus = recordBySession.get(sess.id);
+        // Count ended sessions OR active sessions where the student already submitted
+        if (sess.status === 'ended' || recStatus !== undefined) {
+          countedSessions += 1;
+          if (recStatus === 'approved') {
+            attended += 1;
+          } else if (recStatus === 'pending' || recStatus === 'flagged') {
+            pendingOrFlagged += 1;
+          }
+        }
+      }
+
+      const missed = Math.max(0, countedSessions - attended - pendingOrFlagged);
+      const percentage =
+        countedSessions > 0 ? Number(((attended / countedSessions) * 100).toFixed(1)) : 0;
+
+      let standing = 'No Classes';
+      if (countedSessions > 0) {
+        if (percentage >= alloc.minAttendancePercent) {
+          standing = 'Good';
+        } else if (percentage >= alloc.minAttendancePercent - 10) {
+          standing = 'Warning';
+        } else {
+          standing = 'Poor';
+        }
+      }
+
+      overallAttended += attended;
+      overallTotal += countedSessions;
+
+      return {
+        batchSubjectId: alloc.batchSubjectId,
+        subjectCode: alloc.subjectCode,
+        subjectName: alloc.subjectName,
+        teacherName: alloc.teacherName || 'Unassigned',
+        credits: alloc.credits,
+        minAttendancePercent: alloc.minAttendancePercent,
+        attended,
+        missed,
+        pendingOrFlagged,
+        totalSessions: countedSessions,
+        percentage,
+        standing,
+      };
+    });
+
+    const overallMissed = Math.max(0, overallTotal - overallAttended);
+    const overallPercentage =
+      overallTotal > 0 ? Number(((overallAttended / overallTotal) * 100).toFixed(1)) : 0;
+
+    res.json({
+      student: {
+        fullName: req.user.fullName,
+        email: req.user.email,
+        rollNumber: studentRow.rollNumber,
+        batch,
+        faceEnrolled: studentRow.faceEnrolled,
+        alternativeVerificationMode: studentRow.alternativeVerificationMode,
+      },
+      overall: {
+        attended: overallAttended,
+        missed: overallMissed,
+        totalSessions: overallTotal,
+        percentage: overallPercentage,
+      },
+      courses,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/student/subjects/:batchSubjectId/history
+ * Detailed session-by-session breakdown for the Course Breakdown "Click to view details ->" action.
+ */
+router.get('/subjects/:batchSubjectId/history', async (req, res, next) => {
+  try {
+    const batchSubjectId = z.string().uuid().parse(req.params.batchSubjectId);
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+
+    const allocation = await db
+      .select({
+        id: batchSubjects.id,
+        batchId: batchSubjects.batchId,
+        subjectCode: subjects.code,
+        subjectName: subjects.name,
+        minAttendancePercent: subjects.minAttendancePercent,
+        teacherName: users.fullName,
+      })
+      .from(batchSubjects)
+      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+      .leftJoin(users, eq(batchSubjects.teacherId, users.id))
+      .where(eq(batchSubjects.id, batchSubjectId))
+      .limit(1);
+
+    if (!allocation[0] || allocation[0].batchId !== studentRow?.batchId) {
+      return res.status(404).json({ error: 'Subject not found for your batch' });
+    }
+
+    const sessions = await db
+      .select({
+        id: attendanceSessions.id,
+        startedAt: attendanceSessions.startedAt,
+        expiresAt: attendanceSessions.expiresAt,
+        status: attendanceSessions.status,
+        classroomCode: classrooms.code,
+        classroomName: classrooms.name,
+      })
+      .from(attendanceSessions)
+      .leftJoin(classrooms, eq(attendanceSessions.classroomId, classrooms.id))
+      .where(eq(attendanceSessions.batchSubjectId, batchSubjectId))
+      .orderBy(desc(attendanceSessions.startedAt));
+
+    const records = await db
+      .select({
+        sessionId: attendanceRecords.sessionId,
+        status: attendanceRecords.status,
+        submissionMethod: attendanceRecords.submissionMethod,
+        faceConfidence: attendanceRecords.faceConfidence,
+        environmentConfidence: attendanceRecords.environmentConfidence,
+        livenessPassed: attendanceRecords.livenessPassed,
+        submittedAt: attendanceRecords.submittedAt,
+        reviewNotes: attendanceRecords.reviewNotes,
+      })
+      .from(attendanceRecords)
+      .where(eq(attendanceRecords.studentId, req.user.id));
+
+    const recordMap = new Map(records.map((r) => [r.sessionId, r]));
+
+    const history = sessions.map((s) => {
+      const rec = recordMap.get(s.id);
+      return {
+        sessionId: s.id,
+        startedAt: s.startedAt,
+        sessionStatus: s.status,
+        classroom: s.classroomCode ? `${s.classroomCode} (${s.classroomName})` : 'Unspecified',
+        attendanceStatus: rec ? rec.status : s.status === 'ended' ? 'absent' : 'open',
+        submissionMethod: rec?.submissionMethod || null,
+        submittedAt: rec?.submittedAt || null,
+        reviewNotes: rec?.reviewNotes || null,
+      };
+    });
+
+    res.json({ subject: allocation[0], history });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/student/schedule
+ * Upcoming classes synced from teachers' Google Calendars linked to the student's batch.
+ */
+router.get('/schedule', async (req, res, next) => {
+  try {
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    if (!studentRow) return res.json({ events: [] });
+
+    const allocations = await db
+      .select({ id: batchSubjects.id })
+      .from(batchSubjects)
+      .where(eq(batchSubjects.batchId, studentRow.batchId));
+
+    if (allocations.length === 0) return res.json({ events: [] });
+
+    const ids = allocations.map((a) => a.id);
+    const events = await db
+      .select({
+        id: calendarEvents.id,
+        summary: calendarEvents.summary,
+        location: calendarEvents.location,
+        startTime: calendarEvents.startTime,
+        endTime: calendarEvents.endTime,
+        subjectCode: subjects.code,
+        subjectName: subjects.name,
+        teacherName: users.fullName,
+        classroomCode: classrooms.code,
+      })
+      .from(calendarEvents)
+      .innerJoin(batchSubjects, eq(calendarEvents.batchSubjectId, batchSubjects.id))
+      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+      .leftJoin(users, eq(calendarEvents.teacherId, users.id))
+      .leftJoin(classrooms, eq(calendarEvents.classroomId, classrooms.id))
+      .where(inArray(calendarEvents.batchSubjectId, ids))
+      .orderBy(asc(calendarEvents.startTime));
+
+    res.json({ events });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Device Registration & Replacement ---
+
+router.get('/device', async (req, res, next) => {
+  try {
+    const myDevices = await db
+      .select({
+        id: devices.id,
+        deviceName: devices.deviceName,
+        platform: devices.platform,
+        osVersion: devices.osVersion,
+        keyAlgorithm: devices.keyAlgorithm,
+        attestationStatus: devices.attestationStatus,
+        status: devices.status,
+        registeredAt: devices.registeredAt,
+        revokedAt: devices.revokedAt,
+      })
+      .from(devices)
+      .where(eq(devices.studentId, req.user.id))
+      .orderBy(desc(devices.registeredAt));
+
+    const resetRequests = await db
+      .select()
+      .from(deviceResetRequests)
+      .where(eq(deviceResetRequests.studentId, req.user.id))
+      .orderBy(desc(deviceResetRequests.createdAt));
+
+    res.json({
+      activeDevice: myDevices.find((d) => d.status === 'active') || null,
+      devices: myDevices,
+      resetRequests,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/device/register', async (req, res, next) => {
+  try {
+    if (req.headers['x-client-platform'] !== 'mobile-app') {
+      return res.status(403).json({
+        error: 'Devices can only be cryptographically bound from the Student Mobile App.',
+      });
+    }
+
+    const body = z
+      .object({
+        deviceFingerprint: z.string().min(4).max(200),
+        deviceName: z.string().min(2).max(120),
+        platform: z.enum(['ios', 'android']),
+        osVersion: z.string().max(40).optional().nullable(),
+        publicKey: z.string().min(32),
+        keyAlgorithm: z.enum(['ed25519', 'ecdsa-p256']).default('ed25519'),
+        attestationToken: z.string().optional().nullable(),
+      })
+      .parse(req.body);
+
+    const existingActive = await db.query.devices.findFirst({
+      where: and(eq(devices.studentId, req.user.id), eq(devices.status, 'active')),
+    });
+
+    if (existingActive) {
+      return res.status(409).json({
+        error:
+          'You already have an active registered device. Request an admin-approved device replacement first.',
+        activeDeviceId: existingActive.id,
+      });
+    }
+
+    const publicKeyPem = normalizePublicKeyToPem(body.publicKey, body.keyAlgorithm);
+
+    const [created] = await db
+      .insert(devices)
+      .values({
+        studentId: req.user.id,
+        deviceFingerprint: body.deviceFingerprint,
+        deviceName: body.deviceName,
+        platform: body.platform,
+        osVersion: body.osVersion || null,
+        publicKeyPem,
+        keyAlgorithm: body.keyAlgorithm,
+        attestationStatus: body.attestationToken ? 'token_provided_pending_verify' : 'key_bound',
+        status: 'active',
+      })
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'student',
+      action: 'STUDENT_REGISTERED_DEVICE',
+      entityType: 'device',
+      entityId: created.id,
+      metadata: { platform: body.platform, keyAlgorithm: body.keyAlgorithm },
+      req,
+    });
+
+    res.status(201).json({
+      device: {
+        id: created.id,
+        deviceName: created.deviceName,
+        platform: created.platform,
+        keyAlgorithm: created.keyAlgorithm,
+        status: created.status,
+        registeredAt: created.registeredAt,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/device/reset-request', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        reason: z.string().min(5).max(500),
+      })
+      .parse(req.body);
+
+    const activeDevice = await db.query.devices.findFirst({
+      where: and(eq(devices.studentId, req.user.id), eq(devices.status, 'active')),
+    });
+
+    const pending = await db.query.deviceResetRequests.findFirst({
+      where: and(
+        eq(deviceResetRequests.studentId, req.user.id),
+        eq(deviceResetRequests.status, 'pending')
+      ),
+    });
+    if (pending) {
+      return res.status(409).json({ error: 'You already have a pending device replacement request.' });
+    }
+
+    const [created] = await db
+      .insert(deviceResetRequests)
+      .values({
+        studentId: req.user.id,
+        oldDeviceId: activeDevice?.id || null,
+        reason: body.reason,
+        status: 'pending',
+      })
+      .returning();
+
+    res.status(201).json({ request: created });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Facial Biometric Enrollment & Withdrawal ---
+
+router.post('/biometrics/enroll', async (req, res, next) => {
+  try {
+    if (req.headers['x-client-platform'] !== 'mobile-app') {
+      return res.status(403).json({ error: 'Facial enrollment must be performed in the Mobile App.' });
+    }
+
+    const body = z
+      .object({
+        imagesBase64: z.array(z.string().min(100)).min(1).max(5),
+      })
+      .parse(req.body);
+
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    if (!studentRow?.biometricConsentGiven) {
+      return res.status(403).json({
+        error: 'Biometric consent is required before enrolling facial embeddings.',
+      });
+    }
+
+    // Generate facial embedding in the isolated ML service (raw frames discarded immediately)
+    const mlRes = await enrollFaceEmbedding(body.imagesBase64);
+
+    // Encrypt embedding vector at rest using AES-256-GCM
+    const encrypted = encryptAESGCM(
+      JSON.stringify(mlRes.embedding),
+      env.BIOMETRIC_ENCRYPTION_KEY
+    );
+
+    const now = new Date();
+    const retentionExpiresAt = new Date(
+      now.getTime() + env.BIOMETRIC_RETENTION_DAYS * 24 * 3600 * 1000
+    );
+
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(biometricTemplates)
+        .values({
+          studentId: req.user.id,
+          encryptedEmbedding: encrypted.ciphertext,
+          iv: encrypted.iv,
+          authTag: encrypted.authTag,
+          keyVersion: 'v1',
+          modelName: mlRes.model_name,
+          embeddingDim: mlRes.embedding_dim,
+          qualityScore: mlRes.quality_score,
+          retentionExpiresAt,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: biometricTemplates.studentId,
+          set: {
+            encryptedEmbedding: encrypted.ciphertext,
+            iv: encrypted.iv,
+            authTag: encrypted.authTag,
+            modelName: mlRes.model_name,
+            embeddingDim: mlRes.embedding_dim,
+            qualityScore: mlRes.quality_score,
+            retentionExpiresAt,
+            updatedAt: now,
+          },
+        });
+
+      await tx
+        .update(students)
+        .set({
+          faceEnrolled: true,
+          faceEnrolledAt: now,
+          alternativeVerificationMode: false,
+          updatedAt: now,
+        })
+        .where(eq(students.userId, req.user.id));
+    });
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'student',
+      action: 'STUDENT_FACE_ENROLLED',
+      entityType: 'biometric_template',
+      entityId: req.user.id,
+      metadata: { modelName: mlRes.model_name, qualityScore: mlRes.quality_score },
+      req,
+    });
+
+    res.json({
+      faceEnrolled: true,
+      modelName: mlRes.model_name,
+      qualityScore: mlRes.quality_score,
+      retentionExpiresAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/biometrics/withdraw', async (req, res, next) => {
+  try {
+    const now = new Date();
+    await db.transaction(async (tx) => {
+      await tx.delete(biometricTemplates).where(eq(biometricTemplates.studentId, req.user.id));
+      await tx
+        .update(students)
+        .set({
+          biometricConsentGiven: false,
+          faceEnrolled: false,
+          faceEnrolledAt: null,
+          alternativeVerificationMode: true,
+          updatedAt: now,
+        })
+        .where(eq(students.userId, req.user.id));
+    });
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'student',
+      action: 'STUDENT_WITHDREW_BIOMETRIC_CONSENT',
+      entityType: 'student',
+      entityId: req.user.id,
+      req,
+    });
+
+    res.json({
+      message: 'Biometric template deleted. Alternative faculty verification mode enabled.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Mobile-Only Attendance Submission ---
+
+router.post('/attendance/submit', async (req, res, next) => {
+  try {
+    // Enforce Mobile App only attendance marking
+    if (req.headers['x-client-platform'] !== 'mobile-app') {
+      return res.status(403).json({
+        error: 'Attendance can only be marked from the Student Mobile App.',
+      });
+    }
+
+    const body = z
+      .object({
+        sessionId: z.string().uuid(),
+        deviceId: z.string().uuid(),
+        challengeId: z.string().uuid(),
+        nonce: z.string().min(10),
+        serverSignature: z.string().min(32),
+        deviceSignature: z.string().min(20),
+        signedTimestamp: z.number().int(),
+        framesBase64: z.array(z.string().min(100)).min(1).max(6),
+      })
+      .parse(req.body);
+
+    // 1. Validate session is active
+    const session = await db.query.attendanceSessions.findFirst({
+      where: eq(attendanceSessions.id, body.sessionId),
+    });
+    if (!session || session.status !== 'active' || new Date(session.expiresAt) <= new Date()) {
+      return res.status(410).json({ error: 'Attendance session has expired or ended.' });
+    }
+
+    // 2. Prevent duplicate submissions before running ML
+    const existing = await db.query.attendanceRecords.findFirst({
+      where: and(
+        eq(attendanceRecords.sessionId, session.id),
+        eq(attendanceRecords.studentId, req.user.id)
+      ),
+    });
+    if (existing) {
+      return res.status(409).json({
+        error: 'Duplicate attendance submission rejected.',
+        existingStatus: existing.status,
+      });
+    }
+
+    // 3. Consume single-use cryptographic challenge from Redis
+    const challengeResult = await consumeAndVerifyChallenge({
+      challengeId: body.challengeId,
+      sessionId: session.id,
+      studentId: req.user.id,
+      deviceId: body.deviceId,
+      nonce: body.nonce,
+      serverSignature: body.serverSignature,
+    });
+
+    if (!challengeResult.valid) {
+      return res.status(401).json({
+        error: 'QR challenge verification failed.',
+        reason: challengeResult.reason,
+      });
+    }
+
+    // 4. Verify registered active device & cryptographic signature
+    const device = await db.query.devices.findFirst({
+      where: and(
+        eq(devices.id, body.deviceId),
+        eq(devices.studentId, req.user.id),
+        eq(devices.status, 'active')
+      ),
+    });
+    if (!device) {
+      return res.status(403).json({ error: 'Device not registered or revoked.' });
+    }
+
+    const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}`;
+    const deviceSignatureValid = verifyDeviceSignature({
+      publicKeyPem: device.publicKeyPem,
+      keyAlgorithm: device.keyAlgorithm,
+      message: signedMessage,
+      signatureBase64: body.deviceSignature,
+    });
+
+    if (!deviceSignatureValid) {
+      await logAudit({
+        actorId: req.user.id,
+        actorRole: 'student',
+        action: 'ATTENDANCE_INVALID_DEVICE_SIGNATURE',
+        entityType: 'attendance_session',
+        entityId: session.id,
+        metadata: { deviceId: device.id },
+        req,
+      });
+      return res.status(401).json({ error: 'Cryptographic device signature verification failed.' });
+    }
+
+    // 5. Fetch & decrypt enrolled biometric embedding
+    const biometric = await db.query.biometricTemplates.findFirst({
+      where: eq(biometricTemplates.studentId, req.user.id),
+    });
+    if (!biometric) {
+      return res.status(400).json({
+        error: 'No enrolled facial embedding found. Enroll your face or request manual verification.',
+      });
+    }
+
+    const referenceEmbedding = JSON.parse(
+      decryptAESGCM(
+        {
+          ciphertext: biometric.encryptedEmbedding,
+          iv: biometric.iv,
+          authTag: biometric.authTag,
+        },
+        env.BIOMETRIC_ENCRYPTION_KEY
+      )
+    );
+
+    // 6. Check if classroom reference dataset exists
+    let hasClassroomReference = false;
+    if (session.classroomId) {
+      const classroom = await db.query.classrooms.findFirst({
+        where: eq(classrooms.id, session.classroomId),
+      });
+      hasClassroomReference = Boolean(classroom?.mlProfileReady);
+    }
+
+    // 7. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
+    const mlResult = await runVerificationPipeline({
+      framesBase64: body.framesBase64,
+      referenceEmbedding,
+      classroomId: hasClassroomReference ? session.classroomId : null,
+      livenessChallenge: challengeResult.challenge.livenessChallenge,
+    });
+
+    // 8. Evaluate independent signals via Policy & Risk Layer
+    const policy = evaluateVerificationPolicy({
+      qrValid: true,
+      deviceSignatureValid: true,
+      mlResult,
+      hasClassroomReference,
+    });
+
+    if (policy.decision === 'retry_required') {
+      return res.status(422).json({
+        retryRequired: true,
+        message: policy.retryMessage,
+        riskFlags: policy.riskFlags,
+      });
+    }
+
+    const evidenceExpiresAt =
+      policy.status === 'flagged'
+        ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
+        : null;
+
+    const [record] = await db
+      .insert(attendanceRecords)
+      .values({
+        sessionId: session.id,
+        studentId: req.user.id,
+        deviceId: device.id,
+        challengeId: body.challengeId,
+        challengeKeyEpoch: challengeResult.challenge.keyEpoch,
+        status: policy.status,
+        submissionMethod: 'mobile_biometric',
+        qrValid: true,
+        deviceSignatureValid: true,
+        faceMatched: Boolean(mlResult.face?.matched),
+        faceConfidence: mlResult.face?.confidence ?? null,
+        environmentMatched: hasClassroomReference ? Boolean(mlResult.environment?.matched) : null,
+        environmentConfidence: hasClassroomReference
+          ? mlResult.environment?.confidence ?? null
+          : null,
+        livenessPassed: Boolean(mlResult.liveness?.passed),
+        livenessScore: mlResult.liveness?.score ?? null,
+        livenessChallengeType: challengeResult.challenge.livenessChallenge,
+        riskLevel: policy.riskLevel,
+        riskFlags: policy.riskFlags,
+        evidenceExpiresAt,
+      })
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'student',
+      action: `ATTENDANCE_SUBMITTED_${policy.status.toUpperCase()}`,
+      entityType: 'attendance_record',
+      entityId: record.id,
+      metadata: {
+        sessionId: session.id,
+        riskLevel: policy.riskLevel,
+        riskFlags: policy.riskFlags,
+        faceConfidence: record.faceConfidence,
+        environmentConfidence: record.environmentConfidence,
+        livenessScore: record.livenessScore,
+      },
+      req,
+    });
+
+    res.status(201).json({
+      record: {
+        id: record.id,
+        status: record.status,
+        riskLevel: record.riskLevel,
+        riskFlags: record.riskFlags,
+        signals: {
+          qrValid: record.qrValid,
+          deviceSignatureValid: record.deviceSignatureValid,
+          faceMatched: record.faceMatched,
+          faceConfidence: record.faceConfidence,
+          environmentMatched: record.environmentMatched,
+          environmentConfidence: record.environmentConfidence,
+          livenessPassed: record.livenessPassed,
+          livenessScore: record.livenessScore,
+        },
+        submittedAt: record.submittedAt,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+export default router;

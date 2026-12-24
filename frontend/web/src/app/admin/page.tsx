@@ -1,0 +1,919 @@
+'use client';
+
+import React, { useEffect, useState, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  BookOpen,
+  Building2,
+  ClipboardList,
+  LayoutDashboard,
+  Smartphone,
+  Trash2,
+  Upload,
+  UserPlus,
+} from 'lucide-react';
+import { apiFetch } from '@/lib/api';
+import { useAuth } from '@/context/AuthContext';
+import { AppShell } from '@/components/AppShell';
+
+interface TeacherRow {
+  id: string;
+  email: string;
+  fullName: string;
+  employeeId: string;
+  department: string;
+  designation: string | null;
+  isActive: boolean;
+  calendarConnected: boolean;
+}
+
+interface BatchRow {
+  id: string;
+  code: string;
+  name: string;
+  program: string;
+  academicYear: string;
+  semester: number;
+  isActive: boolean;
+}
+
+interface SubjectRow {
+  id: string;
+  code: string;
+  name: string;
+  credits: number;
+  minAttendancePercent: number;
+}
+
+interface BatchSubjectRow {
+  id: string;
+  batchId: string;
+  batchCode: string;
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  teacherId: string | null;
+  teacherName: string | null;
+  academicTerm: string | null;
+}
+
+interface ClassroomRow {
+  id: string;
+  code: string;
+  name: string;
+  building: string | null;
+  referencePhotoCount: number;
+  mlProfileReady: boolean;
+}
+
+interface DeviceRequestRow {
+  id: string;
+  studentName: string;
+  studentEmail: string;
+  reason: string;
+  status: string;
+  createdAt: string;
+}
+
+interface AuditLogRow {
+  id: string;
+  actorEmail: string | null;
+  actorRole: string | null;
+  action: string;
+  entityType: string;
+  createdAt: string;
+}
+
+export default function AdminDashboardPage() {
+  const { user, loading } = useAuth();
+  const router = useRouter();
+
+  const [tab, setTab] = useState<
+    'overview' | 'teachers' | 'curriculum' | 'classrooms' | 'devices' | 'audit'
+  >('overview');
+
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [teachers, setTeachers] = useState<TeacherRow[]>([]);
+  const [batches, setBatches] = useState<BatchRow[]>([]);
+  const [subjects, setSubjects] = useState<SubjectRow[]>([]);
+  const [batchSubjects, setBatchSubjects] = useState<BatchSubjectRow[]>([]);
+  const [classrooms, setClassrooms] = useState<ClassroomRow[]>([]);
+  const [deviceRequests, setDeviceRequests] = useState<DeviceRequestRow[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Forms
+  const [tEmail, setTEmail] = useState('');
+  const [tName, setTName] = useState('');
+  const [tEmpId, setTEmpId] = useState('');
+  const [tDept, setTDept] = useState('');
+  const [tDesig, setTDesig] = useState('');
+
+  const [bCode, setBCode] = useState('');
+  const [bName, setBName] = useState('');
+  const [bProgram, setBProgram] = useState('');
+  const [bYear, setBYear] = useState('2025-2026');
+  const [bSem, setBSem] = useState(1);
+
+  const [sCode, setSCode] = useState('');
+  const [sName, setSName] = useState('');
+  const [sCredits, setSCredits] = useState(4);
+  const [sMinPct, setSMinPct] = useState(75);
+
+  const [mapBatchId, setMapBatchId] = useState('');
+  const [mapSubjectId, setMapSubjectId] = useState('');
+  const [mapTeacherId, setMapTeacherId] = useState('');
+
+  const [cCode, setCCode] = useState('');
+  const [cName, setCName] = useState('');
+  const [cBuilding, setCBuilding] = useState('');
+  const [refClassroomId, setRefClassroomId] = useState('');
+  const [refAngle, setRefAngle] = useState('front-center');
+  const [refLighting, setRefLighting] = useState('daylight');
+
+  const loadData = useCallback(async () => {
+    try {
+      const [ov, tRes, bRes, sRes, bsRes, cRes, dRes, aRes] = await Promise.all([
+        apiFetch<{ counts: Record<string, number> }>('/api/v1/admin/overview'),
+        apiFetch<{ teachers: TeacherRow[] }>('/api/v1/admin/teachers'),
+        apiFetch<{ batches: BatchRow[] }>('/api/v1/admin/batches'),
+        apiFetch<{ subjects: SubjectRow[] }>('/api/v1/admin/subjects'),
+        apiFetch<{ batchSubjects: BatchSubjectRow[] }>('/api/v1/admin/batch-subjects'),
+        apiFetch<{ classrooms: ClassroomRow[] }>('/api/v1/admin/classrooms'),
+        apiFetch<{ requests: DeviceRequestRow[] }>('/api/v1/admin/device-requests'),
+        apiFetch<{ logs: AuditLogRow[] }>('/api/v1/admin/audit-logs?limit=50'),
+      ]);
+      setCounts(ov.counts);
+      setTeachers(tRes.teachers);
+      setBatches(bRes.batches);
+      setSubjects(sRes.subjects);
+      setBatchSubjects(bsRes.batchSubjects);
+      setClassrooms(cRes.classrooms);
+      setDeviceRequests(dRes.requests);
+      setAuditLogs(aRes.logs);
+
+      if (bRes.batches[0] && !mapBatchId) setMapBatchId(bRes.batches[0].id);
+      if (sRes.subjects[0] && !mapSubjectId) setMapSubjectId(sRes.subjects[0].id);
+      if (tRes.teachers[0] && !mapTeacherId) setMapTeacherId(tRes.teachers[0].id);
+      if (cRes.classrooms[0] && !refClassroomId) setRefClassroomId(cRes.classrooms[0].id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load admin console');
+    }
+  }, [mapBatchId, mapSubjectId, mapTeacherId, refClassroomId]);
+
+  useEffect(() => {
+    if (loading) return;
+    if (!user) {
+      router.replace('/');
+      return;
+    }
+    if (user.role !== 'admin') {
+      router.replace(user.role === 'teacher' ? '/teacher' : '/student');
+      return;
+    }
+    loadData();
+  }, [user, loading, router, loadData]);
+
+  const addTeacher = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch('/api/v1/admin/teachers', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: tEmail,
+          fullName: tName,
+          employeeId: tEmpId,
+          department: tDept,
+          designation: tDesig || null,
+        }),
+      });
+      setTEmail('');
+      setTName('');
+      setTEmpId('');
+      setTDept('');
+      setTDesig('');
+      setNotice('Teacher added to @pw.live allowlist.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add teacher');
+    }
+  };
+
+  const toggleTeacherActive = async (teacher: TeacherRow) => {
+    try {
+      await apiFetch(`/api/v1/admin/teachers/${teacher.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive: !teacher.isActive }),
+      });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const addBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/v1/admin/batches', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: bCode,
+          name: bName,
+          program: bProgram,
+          academicYear: bYear,
+          semester: bSem,
+        }),
+      });
+      setBCode('');
+      setBName('');
+      setBProgram('');
+      setNotice('Batch created.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create batch');
+    }
+  };
+
+  const addSubject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/v1/admin/subjects', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: sCode,
+          name: sName,
+          credits: sCredits,
+          minAttendancePercent: sMinPct,
+        }),
+      });
+      setSCode('');
+      setSName('');
+      setNotice('Subject created.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create subject');
+    }
+  };
+
+  const assignSubjectToBatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/v1/admin/batch-subjects', {
+        method: 'POST',
+        body: JSON.stringify({
+          batchId: mapBatchId,
+          subjectId: mapSubjectId,
+          teacherId: mapTeacherId || null,
+        }),
+      });
+      setNotice('Subject assigned to batch.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to assign subject');
+    }
+  };
+
+  const updateBatchSubjectTeacher = async (id: string, teacherId: string | null) => {
+    try {
+      await apiFetch(`/api/v1/admin/batch-subjects/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ teacherId }),
+      });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update assignment');
+    }
+  };
+
+  const removeBatchSubject = async (id: string) => {
+    try {
+      await apiFetch(`/api/v1/admin/batch-subjects/${id}`, { method: 'DELETE' });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove subject from batch');
+    }
+  };
+
+  const addClassroom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    try {
+      await apiFetch('/api/v1/admin/classrooms', {
+        method: 'POST',
+        body: JSON.stringify({ code: cCode, name: cName, building: cBuilding || null }),
+      });
+      setCCode('');
+      setCName('');
+      setCBuilding('');
+      setNotice('Classroom created.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add classroom');
+    }
+  };
+
+  const handleUploadClassroomPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !refClassroomId) return;
+    setError(null);
+    setNotice(null);
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const imageBase64 = String(reader.result || '');
+        const res = await apiFetch<{ totalReferences: number }>(
+          `/api/v1/admin/classrooms/${refClassroomId}/references`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              imageBase64,
+              angleLabel: refAngle,
+              lightingCondition: refLighting,
+            }),
+          }
+        );
+        setNotice(`Uploaded classroom reference. Total references: ${res.totalReferences}`);
+        await loadData();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Upload failed');
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const reviewDeviceRequest = async (id: string, decision: 'approved' | 'rejected') => {
+    try {
+      await apiFetch(`/api/v1/admin/device-requests/${id}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to review device request');
+    }
+  };
+
+  const navItems = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'teachers', label: 'Teachers (@pw.live)', icon: UserPlus },
+    { id: 'curriculum', label: 'Batches & Subjects', icon: BookOpen },
+    { id: 'classrooms', label: 'Classrooms & ML Refs', icon: Building2 },
+    { id: 'devices', label: 'Device Resets', icon: Smartphone },
+    { id: 'audit', label: 'Audit Logs', icon: ClipboardList },
+  ] as const;
+
+  return (
+    <AppShell
+      title="Administrator Control Plane"
+      subtitle="Authorized exclusively for connect@nitishsingh.in"
+    >
+      <div className="mb-6 flex flex-wrap gap-2 border-b border-slate-200 pb-4">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+                tab === item.id
+                  ? 'bg-slate-900 text-white'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {error && (
+        <div className="mb-5 rounded-lg border border-red-200 bg-red-50 p-3.5 text-sm text-red-700">
+          {error}
+        </div>
+      )}
+      {notice && (
+        <div className="mb-5 rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-700">
+          {notice}
+        </div>
+      )}
+
+      {/* TAB 1: Overview */}
+      {tab === 'overview' && (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {[
+            { label: 'Teachers (@pw.live)', value: counts.teachers ?? 0 },
+            { label: 'Verified Students (@pwioi.com)', value: counts.students ?? 0 },
+            { label: 'Active Batches', value: counts.batches ?? 0 },
+            { label: 'Subjects', value: counts.subjects ?? 0 },
+            { label: 'Classrooms', value: counts.classrooms ?? 0 },
+            { label: 'Active QR Sessions', value: counts.activeSessions ?? 0 },
+            { label: 'Pending Device Resets', value: counts.pendingDeviceResets ?? 0 },
+            { label: 'Flagged Attendance', value: counts.flaggedAttendance ?? 0 },
+          ].map((stat) => (
+            <div key={stat.label} className="rounded-xl border border-slate-200 bg-white p-5">
+              <p className="text-xs font-medium text-slate-500">{stat.label}</p>
+              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">{stat.value}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* TAB 2: Teachers */}
+      {tab === 'teachers' && (
+        <div className="grid gap-6 lg:grid-cols-3">
+          <form
+            onSubmit={addTeacher}
+            className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">Add Faculty Member</h2>
+            <input
+              type="email"
+              required
+              placeholder="faculty@pw.live"
+              value={tEmail}
+              onChange={(e) => setTEmail(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Full Name"
+              value={tName}
+              onChange={(e) => setTName(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Employee ID (e.g., PW-FAC-104)"
+              value={tEmpId}
+              onChange={(e) => setTEmpId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Department (e.g., Computer Science)"
+              value={tDept}
+              onChange={(e) => setTDept(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              placeholder="Designation (optional)"
+              value={tDesig}
+              onChange={(e) => setTDesig(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
+            >
+              Add Teacher
+            </button>
+          </form>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-2">
+            <h2 className="text-base font-bold text-slate-900">Registered Teachers</h2>
+            {teachers.length === 0 ? (
+              <p className="mt-4 text-sm text-slate-500">No teachers added yet.</p>
+            ) : (
+              <div className="mt-4 divide-y divide-slate-100">
+                {teachers.map((t) => (
+                  <div key={t.id} className="flex items-center justify-between gap-3 py-3 text-sm">
+                    <div>
+                      <p className="font-semibold text-slate-900">
+                        {t.fullName} ({t.employeeId})
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {t.email} • {t.department}
+                        {t.calendarConnected ? ' • Calendar Connected' : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleTeacherActive(t)}
+                      className={`rounded-lg px-3 py-1 text-xs font-semibold ${
+                        t.isActive
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {t.isActive ? 'Active' : 'Inactive'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: Batches & Subjects */}
+      {tab === 'curriculum' && (
+        <div className="space-y-6">
+          <div className="grid gap-6 lg:grid-cols-3">
+            {/* Create Batch */}
+            <form
+              onSubmit={addBatch}
+              className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+            >
+              <h3 className="text-sm font-bold text-slate-900">Create Batch</h3>
+              <input
+                type="text"
+                required
+                placeholder="Batch Code (e.g., PWIOI-25-A)"
+                value={bCode}
+                onChange={(e) => setBCode(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                required
+                placeholder="Batch Name"
+                value={bName}
+                onChange={(e) => setBName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                required
+                placeholder="Program (e.g., B.Tech CS & AI)"
+                value={bProgram}
+                onChange={(e) => setBProgram(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  required
+                  placeholder="2025-2026"
+                  value={bYear}
+                  onChange={(e) => setBYear(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={bSem}
+                  onChange={(e) => setBSem(Number(e.target.value) || 1)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Create Batch
+              </button>
+            </form>
+
+            {/* Create Subject */}
+            <form
+              onSubmit={addSubject}
+              className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+            >
+              <h3 className="text-sm font-bold text-slate-900">Add Subject</h3>
+              <input
+                type="text"
+                required
+                placeholder="Subject Code (e.g., 301ADS)"
+                value={sCode}
+                onChange={(e) => setSCode(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                required
+                placeholder="Subject Name"
+                value={sName}
+                onChange={(e) => setSName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="text-[11px] text-slate-500">Credits</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={sCredits}
+                    onChange={(e) => setSCredits(Number(e.target.value) || 4)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-500">Min Attendance %</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={sMinPct}
+                    onChange={(e) => setSMinPct(Number(e.target.value) || 75)}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Create Subject
+              </button>
+            </form>
+
+            {/* Assign Subject to Batch */}
+            <form
+              onSubmit={assignSubjectToBatch}
+              className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+            >
+              <h3 className="text-sm font-bold text-slate-900">Assign Subject to Batch</h3>
+              <select
+                required
+                value={mapBatchId}
+                onChange={(e) => setMapBatchId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select Batch...</option>
+                {batches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.code} — {b.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                required
+                value={mapSubjectId}
+                onChange={(e) => setMapSubjectId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Select Subject...</option>
+                {subjects.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.code} — {s.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={mapTeacherId}
+                onChange={(e) => setMapTeacherId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Assign Teacher (optional)</option>
+                {teachers.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.fullName} ({t.email})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-blue-700 py-2 text-xs font-semibold text-white hover:bg-blue-800"
+              >
+                Assign to Batch
+              </button>
+            </form>
+          </div>
+
+          {/* Batch-Subject Mapping Table */}
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <h3 className="text-base font-bold text-slate-900">
+              Active Batch-Subject Allocations
+            </h3>
+            {batchSubjects.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">No subjects assigned to batches yet.</p>
+            ) : (
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-xs uppercase text-slate-500">
+                      <th className="py-2 pr-4">Batch</th>
+                      <th className="py-2 pr-4">Subject</th>
+                      <th className="py-2 pr-4">Assigned Teacher</th>
+                      <th className="py-2 text-right">Remove</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {batchSubjects.map((bs) => (
+                      <tr key={bs.id}>
+                        <td className="py-2.5 pr-4 font-semibold text-slate-900">{bs.batchCode}</td>
+                        <td className="py-2.5 pr-4 text-slate-700">
+                          {bs.subjectCode} — {bs.subjectName}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <select
+                            value={bs.teacherId || ''}
+                            onChange={(e) =>
+                              updateBatchSubjectTeacher(bs.id, e.target.value || null)
+                            }
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                          >
+                            <option value="">Unassigned</option>
+                            {teachers.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.fullName}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => removeBatchSubject(bs.id)}
+                            className="rounded p-1.5 text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: Classrooms & ML References */}
+      {tab === 'classrooms' && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <form
+            onSubmit={addClassroom}
+            className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">Add Classroom</h2>
+            <input
+              type="text"
+              required
+              placeholder="Room Code (e.g., LH-101)"
+              value={cCode}
+              onChange={(e) => setCCode(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              required
+              placeholder="Classroom Name (e.g., Turing Lecture Hall)"
+              value={cName}
+              onChange={(e) => setCName(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <input
+              type="text"
+              placeholder="Building / Floor"
+              value={cBuilding}
+              onChange={(e) => setCBuilding(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            />
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+            >
+              Add Classroom
+            </button>
+          </form>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+            <h2 className="text-base font-bold text-slate-900">
+              Upload Classroom Environment Reference Photo
+            </h2>
+            <p className="text-xs text-slate-500">
+              Photos are converted into scene descriptors by the isolated Python ML service for
+              classroom environment verification.
+            </p>
+            <select
+              value={refClassroomId}
+              onChange={(e) => setRefClassroomId(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="">Select Classroom...</option>
+              {classrooms.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.code} — {c.name} ({c.referencePhotoCount} refs)
+                </option>
+              ))}
+            </select>
+            <div className="grid grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={refAngle}
+                onChange={(e) => setRefAngle(e.target.value)}
+                placeholder="Angle label (e.g. front-left)"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                value={refLighting}
+                onChange={(e) => setRefLighting(e.target.value)}
+                placeholder="Lighting (e.g. daylight)"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm font-medium text-slate-700 hover:bg-slate-100">
+              <Upload className="h-4 w-4 text-blue-700" />
+              Select Reference Photo to Enroll
+              <input
+                type="file"
+                accept="image/*"
+                onChange={handleUploadClassroomPhoto}
+                className="hidden"
+                disabled={!refClassroomId}
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: Device Reset Requests */}
+      {tab === 'devices' && (
+        <div className="rounded-xl border border-slate-200 bg-white p-6">
+          <h2 className="text-base font-bold text-slate-900">Device Replacement Requests</h2>
+          {deviceRequests.length === 0 ? (
+            <p className="mt-4 text-sm text-slate-500">No device replacement requests.</p>
+          ) : (
+            <div className="mt-4 divide-y divide-slate-100">
+              {deviceRequests.map((req) => (
+                <div key={req.id} className="flex items-center justify-between gap-4 py-3 text-sm">
+                  <div>
+                    <p className="font-semibold text-slate-900">
+                      {req.studentName} ({req.studentEmail})
+                    </p>
+                    <p className="text-xs text-slate-600">Reason: {req.reason}</p>
+                  </div>
+                  {req.status === 'pending' ? (
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => reviewDeviceRequest(req.id, 'approved')}
+                        className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white"
+                      >
+                        Approve Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => reviewDeviceRequest(req.id, 'rejected')}
+                        className="rounded-lg bg-red-600 px-3 py-1 text-xs font-semibold text-white"
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="rounded bg-slate-100 px-2.5 py-1 text-xs font-semibold uppercase text-slate-600">
+                      {req.status}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 6: Audit Logs */}
+      {tab === 'audit' && (
+        <div className="rounded-xl border border-slate-200 bg-white p-6">
+          <h2 className="text-base font-bold text-slate-900">Security &amp; Compliance Audit Log</h2>
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 uppercase text-slate-500">
+                  <th className="py-2 pr-4">Timestamp</th>
+                  <th className="py-2 pr-4">Actor</th>
+                  <th className="py-2 pr-4">Role</th>
+                  <th className="py-2 pr-4">Action</th>
+                  <th className="py-2">Entity</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {auditLogs.map((l) => (
+                  <tr key={l.id}>
+                    <td className="py-2 pr-4 text-slate-500">
+                      {new Date(l.createdAt).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-4 text-slate-800">{l.actorEmail || 'system'}</td>
+                    <td className="py-2 pr-4 uppercase text-slate-600">{l.actorRole || '—'}</td>
+                    <td className="py-2 pr-4 font-semibold text-slate-900">{l.action}</td>
+                    <td className="py-2 text-slate-600">{l.entityType}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </AppShell>
+  );
+}

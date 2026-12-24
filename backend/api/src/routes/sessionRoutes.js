@@ -1,0 +1,426 @@
+/**
+ * @fileoverview Attendance Session & Stable-QR Rotating Challenge Routes.
+ *
+ * Implements the Stable-QR / Rotating-Key architecture:
+ * - Teacher activates an attendance session for a batch-subject and classroom.
+ * - QR payload is `pwatt://session/<sessionPublicCode>`, which remains constant so
+ *   the displayed QR code image never flickers or changes pixels.
+ * - Cryptographic challenge keys rotate every `keyRotationSeconds` in Redis.
+ * - Mobile clients scan the QR and immediately request a single-use server-signed
+ *   challenge tied to the current rotating key epoch and a randomized active liveness prompt.
+ */
+import crypto from 'node:crypto';
+import express from 'express';
+import { eq, and, sql } from 'drizzle-orm';
+import { z } from 'zod';
+import { db } from '../db/index.js';
+import {
+  attendanceSessions,
+  attendanceRecords,
+  batchSubjects,
+  batches,
+  subjects,
+  classrooms,
+  students,
+  devices,
+} from '../db/schema.js';
+import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
+import { verifyAppToken } from '../services/cryptoService.js';
+import { getOrRotateSessionKey, issueAttendanceChallenge } from '../services/redisService.js';
+import { logAudit } from '../services/auditService.js';
+import { env } from '../config/env.js';
+
+const router = express.Router();
+
+/**
+ * Helper to fetch full class metadata for a session and auto-expire if past expiresAt.
+ */
+async function loadAndRefreshSession(whereCondition) {
+  const rows = await db
+    .select({
+      id: attendanceSessions.id,
+      sessionPublicCode: attendanceSessions.sessionPublicCode,
+      batchSubjectId: attendanceSessions.batchSubjectId,
+      teacherId: attendanceSessions.teacherId,
+      classroomId: attendanceSessions.classroomId,
+      durationSeconds: attendanceSessions.durationSeconds,
+      keyRotationSeconds: attendanceSessions.keyRotationSeconds,
+      status: attendanceSessions.status,
+      startedAt: attendanceSessions.startedAt,
+      expiresAt: attendanceSessions.expiresAt,
+      endedAt: attendanceSessions.endedAt,
+      batchId: batches.id,
+      batchCode: batches.code,
+      batchName: batches.name,
+      subjectCode: subjects.code,
+      subjectName: subjects.name,
+      classroomCode: classrooms.code,
+      classroomName: classrooms.name,
+    })
+    .from(attendanceSessions)
+    .innerJoin(batchSubjects, eq(attendanceSessions.batchSubjectId, batchSubjects.id))
+    .innerJoin(batches, eq(batchSubjects.batchId, batches.id))
+    .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+    .leftJoin(classrooms, eq(attendanceSessions.classroomId, classrooms.id))
+    .where(whereCondition)
+    .limit(1);
+
+  const session = rows[0];
+  if (!session) return null;
+
+  if (session.status === 'active' && new Date(session.expiresAt).getTime() <= Date.now()) {
+    await db
+      .update(attendanceSessions)
+      .set({ status: 'ended', endedAt: new Date(session.expiresAt) })
+      .where(eq(attendanceSessions.id, session.id));
+    session.status = 'ended';
+    session.endedAt = session.expiresAt;
+  }
+
+  return session;
+}
+
+/**
+ * POST /api/v1/sessions
+ * Teacher starts a live attendance session.
+ */
+router.post('/', authenticate, requireRole('teacher'), async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        batchSubjectId: z.string().uuid(),
+        classroomId: z.string().uuid().optional().nullable(),
+        calendarEventId: z.string().uuid().optional().nullable(),
+        durationSeconds: z.coerce.number().int().min(30).max(3600).default(180),
+        keyRotationSeconds: z.coerce
+          .number()
+          .int()
+          .min(3)
+          .max(60)
+          .default(env.QR_KEY_ROTATION_SECONDS),
+      })
+      .parse(req.body);
+
+    const allocation = await db.query.batchSubjects.findFirst({
+      where: and(
+        eq(batchSubjects.id, body.batchSubjectId),
+        eq(batchSubjects.teacherId, req.user.id),
+        eq(batchSubjects.isActive, true)
+      ),
+    });
+
+    if (!allocation) {
+      return res.status(403).json({
+        error: 'You are not assigned to this batch-subject allocation.',
+      });
+    }
+
+    const sessionPublicCode = `SESS-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const startedAt = new Date();
+    const expiresAt = new Date(startedAt.getTime() + body.durationSeconds * 1000);
+
+    const [created] = await db
+      .insert(attendanceSessions)
+      .values({
+        sessionPublicCode,
+        batchSubjectId: body.batchSubjectId,
+        teacherId: req.user.id,
+        classroomId: body.classroomId || null,
+        calendarEventId: body.calendarEventId || null,
+        durationSeconds: body.durationSeconds,
+        keyRotationSeconds: body.keyRotationSeconds,
+        status: 'active',
+        startedAt,
+        expiresAt,
+      })
+      .returning();
+
+    // Prime the initial rotating cryptographic key in Redis
+    const keyInfo = await getOrRotateSessionKey(created.id, created.keyRotationSeconds);
+    const fullSession = await loadAndRefreshSession(eq(attendanceSessions.id, created.id));
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'teacher',
+      action: 'TEACHER_STARTED_SESSION',
+      entityType: 'attendance_session',
+      entityId: created.id,
+      metadata: {
+        sessionPublicCode,
+        batchSubjectId: body.batchSubjectId,
+        durationSeconds: body.durationSeconds,
+      },
+      req,
+    });
+
+    res.status(201).json({
+      session: fullSession,
+      qrPayload: `pwatt://session/${fullSession.sessionPublicCode}`,
+      keyRotation: {
+        epoch: keyInfo.epoch,
+        secondsUntilRotation: keyInfo.secondsUntilRotation,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/sessions/:code/qr-state
+ * Returns minimal class info, countdown timer, and rotating key epoch for Teacher's QR screen.
+ */
+router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, res, next) => {
+  try {
+    const code = req.params.code.trim();
+    const session = await loadAndRefreshSession(eq(attendanceSessions.sessionPublicCode, code));
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+    if (session.teacherId !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    const remainingSeconds = Math.max(
+      0,
+      Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000)
+    );
+    const keyInfo =
+      session.status === 'active'
+        ? await getOrRotateSessionKey(session.id, session.keyRotationSeconds)
+        : null;
+
+    const [submissionStats] = await db
+      .select({ count: sql`count(*)::int` })
+      .from(attendanceRecords)
+      .where(eq(attendanceRecords.sessionId, session.id));
+
+    res.json({
+      session: {
+        id: session.id,
+        sessionPublicCode: session.sessionPublicCode,
+        status: session.status,
+        subjectCode: session.subjectCode,
+        subjectName: session.subjectName,
+        batchCode: session.batchCode,
+        batchName: session.batchName,
+        classroomCode: session.classroomCode,
+        classroomName: session.classroomName,
+        startedAt: session.startedAt,
+        expiresAt: session.expiresAt,
+        remainingSeconds,
+        durationSeconds: session.durationSeconds,
+      },
+      qrPayload: `pwatt://session/${session.sessionPublicCode}`,
+      keyRotation: keyInfo
+        ? {
+            epoch: keyInfo.epoch,
+            secondsUntilRotation: keyInfo.secondsUntilRotation,
+          }
+        : null,
+      submissionsCount: submissionStats?.count ?? 0,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/sessions/:code/qr-stream
+ * Server-Sent Events (SSE) stream pushing live countdown timer & rotating key epoch heartbeat.
+ * Keeps the QR code matrix image completely static while notifying the screen of key rotation.
+ */
+router.get('/:code/qr-stream', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const rawToken =
+      (authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null) ||
+      (typeof req.query.token === 'string' ? req.query.token : null);
+
+    if (!rawToken) return res.status(401).json({ error: 'Authentication required' });
+
+    const payload = await verifyAppToken(rawToken);
+    if (payload.role !== 'teacher') return res.status(403).json({ error: 'Forbidden' });
+
+    const session = await loadAndRefreshSession(
+      eq(attendanceSessions.sessionPublicCode, req.params.code.trim())
+    );
+    if (!session || session.teacherId !== payload.sub) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const pushState = async () => {
+      const current = await loadAndRefreshSession(eq(attendanceSessions.id, session.id));
+      const remainingSeconds = Math.max(
+        0,
+        Math.ceil((new Date(current.expiresAt).getTime() - Date.now()) / 1000)
+      );
+      const keyInfo =
+        current.status === 'active'
+          ? await getOrRotateSessionKey(current.id, current.keyRotationSeconds)
+          : null;
+      const [stats] = await db
+        .select({ count: sql`count(*)::int` })
+        .from(attendanceRecords)
+        .where(eq(attendanceRecords.sessionId, current.id));
+
+      res.write(
+        `data: ${JSON.stringify({
+          status: current.status,
+          remainingSeconds,
+          keyEpoch: keyInfo?.epoch ?? null,
+          secondsUntilRotation: keyInfo?.secondsUntilRotation ?? 0,
+          submissionsCount: stats?.count ?? 0,
+        })}\n\n`
+      );
+
+      if (current.status !== 'active') {
+        clearInterval(interval);
+        res.end();
+      }
+    };
+
+    await pushState();
+    const interval = setInterval(pushState, 1000);
+    req.on('close', () => clearInterval(interval));
+  } catch {
+    res.status(401).end();
+  }
+});
+
+/**
+ * POST /api/v1/sessions/:id/end
+ * Teacher manually closes an active attendance session early.
+ */
+router.post('/:id/end', authenticate, requireRole('teacher'), async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const session = await db.query.attendanceSessions.findFirst({
+      where: and(eq(attendanceSessions.id, id), eq(attendanceSessions.teacherId, req.user.id)),
+    });
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    const [updated] = await db
+      .update(attendanceSessions)
+      .set({ status: 'ended', endedAt: new Date() })
+      .where(eq(attendanceSessions.id, id))
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'teacher',
+      action: 'TEACHER_ENDED_SESSION',
+      entityType: 'attendance_session',
+      entityId: id,
+      req,
+    });
+
+    res.json({ session: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/v1/sessions/:code/challenge
+ * Student Mobile App scans the stable QR (`pwatt://session/<code_>`) and requests
+ * a short-lived, single-use, server-signed cryptographic challenge bound to:
+ * - Current active rotating Redis key epoch
+ * - Student's registered active device
+ * - Randomized active liveness prompt
+ */
+router.post(
+  '/:code/challenge',
+  authenticate,
+  requireRole('student'),
+  requireRegistrationCompleted,
+  async (req, res, next) => {
+    try {
+      const clientPlatform = req.headers['x-client-platform'];
+      if (clientPlatform !== 'mobile-app') {
+        return res.status(403).json({
+          error: 'Attendance challenges can only be requested from the official Student Mobile App.',
+        });
+      }
+
+      const body = z.object({ deviceId: z.string().uuid() }).parse(req.body);
+      const code = req.params.code.trim();
+
+      const session = await loadAndRefreshSession(eq(attendanceSessions.sessionPublicCode, code));
+      if (!session) return res.status(404).json({ error: 'Attendance session not found.' });
+      if (session.status !== 'active') {
+        return res.status(410).json({ error: 'This attendance session has already ended.' });
+      }
+
+      const studentRow = await db.query.students.findFirst({
+        where: eq(students.userId, req.user.id),
+      });
+      if (!studentRow || studentRow.batchId !== session.batchId) {
+        return res.status(403).json({
+          error: 'You are not enrolled in the batch for this class session.',
+        });
+      }
+
+      if (!studentRow.faceEnrolled && !studentRow.alternativeVerificationMode) {
+        return res.status(400).json({
+          error: 'Complete facial enrollment in the mobile app before marking attendance.',
+          code: 'FACE_NOT_ENROLLED',
+        });
+      }
+
+      const device = await db.query.devices.findFirst({
+        where: and(
+          eq(devices.id, body.deviceId),
+          eq(devices.studentId, req.user.id),
+          eq(devices.status, 'active')
+        ),
+      });
+      if (!device) {
+        return res.status(403).json({
+          error: 'This device is not your registered active device.',
+          code: 'DEVICE_NOT_AUTHORIZED',
+        });
+      }
+
+      const existingRecord = await db.query.attendanceRecords.findFirst({
+        where: and(
+          eq(attendanceRecords.sessionId, session.id),
+          eq(attendanceRecords.studentId, req.user.id)
+        ),
+      });
+      if (existingRecord) {
+        return res.status(409).json({
+          error: `Attendance already recorded for this session (status: ${existingRecord.status}).`,
+        });
+      }
+
+      const challenge = await issueAttendanceChallenge({
+        sessionId: session.id,
+        studentId: req.user.id,
+        deviceId: device.id,
+        rotationSeconds: session.keyRotationSeconds,
+      });
+
+      res.json({
+        session: {
+          id: session.id,
+          sessionPublicCode: session.sessionPublicCode,
+          subjectCode: session.subjectCode,
+          subjectName: session.subjectName,
+          batchCode: session.batchCode,
+          classroomCode: session.classroomCode,
+          classroomName: session.classroomName,
+          expiresAt: session.expiresAt,
+        },
+        challenge,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+export default router;

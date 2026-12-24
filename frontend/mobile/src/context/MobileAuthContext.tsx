@@ -1,0 +1,145 @@
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { mobileFetch, getAuthToken, setAuthToken } from '@/services/api';
+import { getRegisteredDeviceId, saveRegisteredDeviceId } from '@/services/deviceCrypto';
+
+export interface MobileUser {
+  id: string;
+  email: string;
+  role: string;
+  fullName: string;
+  registrationCompleted: boolean;
+}
+
+export interface MobileStudentProfile {
+  rollNumber: string;
+  batchId: string;
+  batch: { id: string; code: string; name: string; program: string };
+  biometricConsentGiven: boolean;
+  alternativeVerificationMode: boolean;
+  faceEnrolled: boolean;
+}
+
+export interface MobileActiveDevice {
+  id: string;
+  deviceName: string;
+  platform: string;
+  keyAlgorithm: string;
+  status: string;
+}
+
+interface MobileAuthContextValue {
+  user: MobileUser | null;
+  profile: MobileStudentProfile | null;
+  activeDevice: MobileActiveDevice | null;
+  localDeviceId: string | null;
+  loading: boolean;
+  refresh: () => Promise<void>;
+  signInWithGoogleIdToken: (idToken: string) => Promise<{ requiresRegistration: boolean }>;
+  completeExternalLogin: (token: string) => Promise<void>;
+  signOut: () => Promise<void>;
+}
+
+const MobileAuthContext = createContext<MobileAuthContextValue | null>(null);
+
+export function MobileAuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<MobileUser | null>(null);
+  const [profile, setProfile] = useState<MobileStudentProfile | null>(null);
+  const [activeDevice, setActiveDevice] = useState<MobileActiveDevice | null>(null);
+  const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      const storedDevId = await getRegisteredDeviceId();
+      setLocalDeviceId(storedDevId);
+
+      if (!token) {
+        setUser(null);
+        setProfile(null);
+        setActiveDevice(null);
+        return;
+      }
+
+      const res = await mobileFetch<{
+        user: MobileUser;
+        profile: MobileStudentProfile | null;
+        activeDevice: MobileActiveDevice | null;
+      }>('/api/v1/auth/me');
+
+      setUser(res.user);
+      setProfile(res.profile);
+      setActiveDevice(res.activeDevice);
+      if (res.activeDevice && storedDevId !== res.activeDevice.id) {
+        await saveRegisteredDeviceId(res.activeDevice.id);
+        setLocalDeviceId(res.activeDevice.id);
+      }
+    } catch {
+      await setAuthToken(null);
+      setUser(null);
+      setProfile(null);
+      setActiveDevice(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh]);
+
+  const signInWithGoogleIdToken = async (idToken: string) => {
+    const res = await mobileFetch<{
+      token: string;
+      user: MobileUser;
+      requiresRegistration: boolean;
+    }>('/api/v1/auth/google/id-token', {
+      method: 'POST',
+      body: JSON.stringify({ idToken }),
+    });
+
+    if (res.user.role !== 'student') {
+      throw new Error('The mobile app is exclusively for @pwioi.com students.');
+    }
+
+    await setAuthToken(res.token);
+    await refresh();
+    return { requiresRegistration: res.requiresRegistration };
+  };
+
+  const completeExternalLogin = async (token: string) => {
+    await setAuthToken(token);
+    await refresh();
+  };
+
+  const signOut = async () => {
+    await setAuthToken(null);
+    setUser(null);
+    setProfile(null);
+    setActiveDevice(null);
+  };
+
+  return (
+    <MobileAuthContext.Provider
+      value={{
+        user,
+        profile,
+        activeDevice,
+        localDeviceId,
+        loading,
+        refresh,
+        signInWithGoogleIdToken,
+        completeExternalLogin,
+        signOut,
+      }}
+    >
+      {children}
+    </MobileAuthContext.Provider>
+  );
+}
+
+export function useMobileAuth() {
+  const ctx = useContext(MobileAuthContext);
+  if (!ctx) throw new Error('useMobileAuth must be used inside MobileAuthProvider');
+  return ctx;
+}
