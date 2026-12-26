@@ -17,6 +17,7 @@ export async function authenticate(req, res, next) {
 
   const token = authHeader.slice('Bearer '.length).trim();
   try {
+    // Verify the JWT and extract the payload : payload contains the subject (user ID) and other claims.
     const payload = await verifyAppToken(token);
     const user = await db.query.users.findFirst({
       where: eq(users.id, payload.sub),

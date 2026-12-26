@@ -32,12 +32,14 @@ export const attendanceStatusEnum = pgEnum('attendance_status', ['pending', 'fla
 
 // --- 1. Core Users & Role Profiles ---
 
+// Users table stores all users (admins, teachers, students) with role-based separation
 export const users = pgTable(
   'users',
   {
     id: uuid('id').defaultRandom().primaryKey(),
     email: text('email').notNull().unique(),
     // Nullable until an admin-created teacher signs in with Google for the first time
+    // what domain the user belongs to is verified via Google OAuth and stored in the `googleSub` field.
     googleSub: text('google_sub').unique(),
     role: userRoleEnum('role').notNull(),
     fullName: text('full_name').notNull(),
@@ -91,7 +93,7 @@ export const students = pgTable(
 export const teachers = pgTable('teachers', {
   userId: uuid('user_id')
     .primaryKey()
-    .references(() => users.id, { onDelete: 'cascade' }),
+    .references(() => users.id, { onDelete: 'cascade' }), 
   employeeId: text('employee_id').notNull().unique(),
   department: text('department').notNull(),
   designation: text('designation'),
@@ -104,6 +106,11 @@ export const teachers = pgTable('teachers', {
 });
 
 // Encrypted Google OAuth tokens for teacher Google Calendar API synchronization
+// Stored separately from the main users table to minimize exposure of sensitive tokens
+// oauthTokens table is only accessible by the backend service with strict access controls
+// how do we verify that the tokens are valid? We can use the Google OAuth tokeninfo endpoint to validate the access token and refresh token periodically. If the access token is expired, we can use the refresh token to obtain a new access token. If the refresh token is invalid or revoked, we can prompt the teacher to re-authenticate with Google.
+// The encrypted tokens are stored using AES-256-GCM with a unique IV and authentication tag for each token. The encryption key is stored in a secure environment variable and rotated periodically.
+// AES-256-GCM is decrytable only with the correct key, IV, and authentication tag. The encrypted tokens are never stored in plaintext in the database or logs.
 export const oauthTokens = pgTable('oauth_tokens', {
   userId: uuid('user_id')
     .primaryKey()
@@ -306,6 +313,9 @@ export const attendanceSessions = pgTable(
   ]
 );
 
+// what is the difference between attendanceSessions and attendanceRecords? attendanceSessions are created by teachers for a specific batch and subject, 
+// and they represent a time window during which students can submit their attendance. attendanceRecords are created when students submit their attendance 
+// for a specific session, and they contain the verification signals and review metadata for that submission.
 export const attendanceRecords = pgTable(
   'attendance_records',
   {

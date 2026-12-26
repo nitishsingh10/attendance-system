@@ -6,7 +6,7 @@
  * - JWT issuance and verification via jose
  */
 import crypto from 'node:crypto';
-import { SignJWT, jwtVerify } from 'jose';
+import { SignJWT, jwtVerify } from 'jose'; // it could be done with jsonwebtoken, but jose is more modern and supports async crypto APIs
 import { env } from '../config/env.js';
 
 const jwtKey = new TextEncoder().encode(env.JWT_SECRET);

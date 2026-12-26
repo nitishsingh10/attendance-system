@@ -6,6 +6,8 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
+// Define the expected environment variables and their validation rules
+// zod schema ensures type safety and runtime validation.
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(4000),
@@ -18,7 +20,7 @@ const envSchema = z.object({
   ALLOW_OPEN_TEST_ROLES: z
     .enum(['true', 'false'])
     .default('false')
-    .transform((v) => v === 'true'),
+    .transform((v) => v === 'true'), //transform method converts string to boolean
 
   // PostgreSQL & Redis connections
   DATABASE_URL: z
@@ -54,6 +56,7 @@ const envSchema = z.object({
   EVIDENCE_RETENTION_HOURS: z.coerce.number().int().min(1).max(720).default(72),
 });
 
+// Parse and validate the environment variables against the schema
 const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
@@ -68,6 +71,7 @@ export const env = parsed.data;
  * Returns all valid Google OAuth Client IDs (Web + iOS + Android) allowed to issue ID tokens.
  * @returns {string[]}
  */
+// it is used to validate the `aud` claim in Google ID tokens, ensuring that only tokens issued for the configured client IDs are accepted.
 export function getAllowedGoogleClientIds() {
   const ids = [env.GOOGLE_CLIENT_ID, ...env.GOOGLE_EXTRA_CLIENT_IDS.split(',')]
     .map((id) => id.trim())
