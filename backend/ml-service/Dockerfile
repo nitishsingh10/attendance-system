@@ -12,7 +12,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN python scripts/download_models.py || true
+# Store pretrained ONNX weights outside /app/data so runtime classroom volume mounts never hide them
+ENV ML_MODELS_DIR=/app/pretrained_models
+RUN python scripts/download_models.py
 
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -126,4 +126,17 @@ test('Risk policy engine evaluates independent signals properly', () => {
     },
   });
   assert.equal(retry.decision, 'retry_required');
+
+  const diffPerson = evaluateVerificationPolicy({
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: false,
+    mlResult: {
+      face: { face_detected: true, matched: false, confidence: 0.12 },
+      liveness: { passed: true, score: 0.85, flags: [] },
+      environment: { evaluated: false, matched: false, confidence: 0 },
+    },
+  });
+  assert.equal(diffPerson.decision, 'rejected');
+  assert.ok(diffPerson.riskFlags.includes('different_person_or_severe_mismatch'));
 });

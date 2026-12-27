@@ -84,3 +84,24 @@ def test_liveness_flags_static_identical_frames():
     res = liveness_service.analyze([frame, frame.copy()], [[40, 40, 100, 100], [40, 40, 100, 100]], "blink")
     assert "static_frame_replay_suspected" in res["flags"]
     assert res["score"] < 0.65
+
+
+def test_pipeline_rejects_blank_or_no_face_frames():
+    blank = np.full((320, 320, 3), 180, dtype=np.uint8)
+    b64 = _encode_png(blank)
+    res = client.post(
+        "/v1/pipeline/verify",
+        headers=_auth_headers(),
+        json={
+            "frames_base64": [b64, b64, b64],
+            "reference_embedding": [0.1] * 128,
+            "liveness_challenge": "blink",
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["face"]["face_detected"] is False
+    assert body["face"]["matched"] is False
+    assert body["face"]["confidence"] == 0.0
+    assert body["liveness"]["passed"] is False
+

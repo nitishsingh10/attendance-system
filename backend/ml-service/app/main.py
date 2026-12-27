@@ -25,8 +25,9 @@ app = FastAPI(
 
 @app.get("/health")
 def health() -> dict:
+    ready = face_service.models_ready
     return {
-        "status": "ok",
+        "status": "ok" if ready else "degraded",
         "face_model": face_service.active_model_name,
     }
 
@@ -82,14 +83,42 @@ def delete_classroom_ref(req: ClassroomDeleteRequest) -> dict:
 def verify_pipeline(req: PipelineVerifyRequest) -> PipelineVerifyResponse:
     frames = [decode_base64_image(b64) for b64 in req.frames_base64]
 
-    # Detect faces across all frames for temporal liveness, verify identity on clearest frame
+    # Detect faces across all frames using YuNet
     bboxes = []
     for frame in frames:
         detected = face_service.detect_primary_face(frame)
         bboxes.append(detected[1] if detected else None)
 
-    # Choose first frame with detected face (or frame 0)
-    primary_idx = next((i for i, b in enumerate(bboxes) if b is not None), 0)
+    detected_indices = [i for i, b in enumerate(bboxes) if b is not None]
+    required_face_frames = 2 if len(frames) >= 2 else 1
+
+    if len(detected_indices) < required_face_frames:
+        # Strict no-face gate: refuse to verify identity or liveness when face is missing
+        primary_frame = frames[0]
+        env_result = environment_service.verify_environment(
+            primary_frame, classroom_id=req.classroom_id, face_bbox=None
+        )
+        return PipelineVerifyResponse(
+            face={
+                "face_detected": False,
+                "matched": False,
+                "confidence": 0.0,
+                "model_name": face_service.active_model_name,
+                "bbox": None,
+            },
+            liveness={
+                "passed": False,
+                "score": 0.0,
+                "challenge_requested": req.liveness_challenge,
+                "challenge_verified": False,
+                "flags": ["no_face_detected_across_frames"],
+                "metrics": {},
+            },
+            environment=env_result,
+        )
+
+    # Verify facial identity on the frame with the largest detected face
+    primary_idx = max(detected_indices, key=lambda idx: bboxes[idx][2] * bboxes[idx][3])
     primary_frame = frames[primary_idx]
     primary_bbox = bboxes[primary_idx]
 

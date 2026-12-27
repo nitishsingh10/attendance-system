@@ -833,6 +833,14 @@ router.post('/attendance/submit', async (req, res, next) => {
       });
     }
 
+    if (biometric && !body.manualVerificationRequested && biometric.modelName !== 'yunet+sface-onnx') {
+      return res.status(409).json({
+        error:
+          'Your facial template was created with an outdated model. Re-enroll your face in Profile -> Enroll Face.',
+        code: 'REENROLL_REQUIRED',
+      });
+    }
+
     // 6. Check if classroom reference dataset exists
     let hasClassroomReference = false;
     if (session.classroomId) {

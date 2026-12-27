@@ -16,10 +16,12 @@
  */
 
 export const THRESHOLDS = {
-  FACE_STRONG_MATCH: 0.62,
-  FACE_BORDERLINE_MIN: 0.45,
+  // OpenCV SFace official FR_COSINE same-person threshold is 0.363
+  FACE_STRONG_MATCH: 0.44,
+  FACE_BORDERLINE_MIN: 0.34,
+  FACE_HARD_MISMATCH: 0.20,
   ENV_CONTEXT_MATCH: 0.52,
-  LIVENESS_STRONG_PASS: 0.65,
+  LIVENESS_STRONG_PASS: 0.60,
   LIVENESS_HARD_SPOOF: 0.35,
 };
 
@@ -84,6 +86,16 @@ export function evaluateVerificationPolicy({
 
   // Evaluate Facial Identity
   const faceScore = Number(face.confidence ?? 0);
+  if (faceScore < THRESHOLDS.FACE_HARD_MISMATCH) {
+    riskFlags.push('different_person_or_severe_mismatch');
+    return {
+      decision: 'rejected',
+      status: 'rejected',
+      riskLevel: 'high',
+      riskFlags,
+    };
+  }
+
   const faceStrong = faceScore >= THRESHOLDS.FACE_STRONG_MATCH;
   const faceBorderline = faceScore >= THRESHOLDS.FACE_BORDERLINE_MIN && !faceStrong;
 

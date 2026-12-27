@@ -1,5 +1,6 @@
-"""Downloads OpenCV Zoo YuNet & SFace ONNX weights into backend/ml-service/data/models/."""
+"""Downloads OpenCV Zoo YuNet & SFace ONNX weights into ML_MODELS_DIR (or data/models/)."""
 
+import os
 from pathlib import Path
 import urllib.request
 
@@ -16,16 +17,24 @@ MODELS = {
 
 
 def main() -> None:
-    target_dir = Path(__file__).resolve().parent.parent / "data" / "models"
+    env_dir = os.environ.get("ML_MODELS_DIR")
+    target_dir = (
+        Path(env_dir)
+        if env_dir
+        else Path(__file__).resolve().parent.parent / "data" / "models"
+    )
     target_dir.mkdir(parents=True, exist_ok=True)
     for filename, url in MODELS.items():
         dest = target_dir / filename
-        if dest.exists():
+        if dest.exists() and dest.stat().st_size > 100_000:
             print(f"[ok] {filename} already exists ({dest.stat().st_size} bytes)")
             continue
-        print(f"[downloading] {filename} ...")
+        print(f"[downloading] {filename} -> {dest} ...")
         urllib.request.urlretrieve(url, dest)
-        print(f"[done] {filename} ({dest.stat().st_size} bytes)")
+        size = dest.stat().st_size
+        if size < 100_000:
+            raise RuntimeError(f"Downloaded {filename} looks corrupt ({size} bytes)")
+        print(f"[done] {filename} ({size} bytes)")
 
 
 if __name__ == "__main__":
