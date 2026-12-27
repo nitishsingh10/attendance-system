@@ -24,23 +24,20 @@ export default function EnrollFaceScreen() {
   const { refresh } = useMobileAuth();
   const router = useRouter();
   const [capturing, setCapturing] = useState(false);
-  const [stepProgress, setStepProgress] = useState(0);
 
   const captureAndEnroll = async () => {
     if (!cameraRef.current) return;
     setCapturing(true);
-    setStepProgress(0);
     try {
       const frames: string[] = [];
       for (let i = 0; i < 3; i += 1) {
-        setStepProgress(i + 1);
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
           quality: 0.65,
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        await new Promise((r) => setTimeout(r, 400));
+        if (i < 2) await new Promise((r) => setTimeout(r, 350));
       }
 
       if (frames.length === 0) {
@@ -62,7 +59,6 @@ export default function EnrollFaceScreen() {
       Alert.alert('Enrollment Failed', err instanceof Error ? err.message : 'Please try again.');
     } finally {
       setCapturing(false);
-      setStepProgress(0);
     }
   };
 
@@ -104,7 +100,7 @@ export default function EnrollFaceScreen() {
           <View style={styles.ovalGuide} />
           {capturing && (
             <View style={styles.captureBadge}>
-              <Text style={styles.captureText}>Capturing frame {stepProgress} of 3...</Text>
+              <Text style={styles.captureText}>Scanning face...</Text>
             </View>
           )}
         </View>

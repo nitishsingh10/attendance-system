@@ -511,6 +511,98 @@ router.post('/attendance/:recordId/review', async (req, res, next) => {
 });
 
 /**
+ * GET /api/v1/teacher/sessions/:sessionId/evidence-gallery
+ * Returns all students who attempted attendance in a session along with their decrypted
+ * verification photo (irrespective of approved/flagged/rejected) so faculty can review visually.
+ */
+router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
+  try {
+    const sessionId = z.string().uuid().parse(req.params.sessionId);
+    const session = await db.query.attendanceSessions.findFirst({
+      where: and(
+        eq(attendanceSessions.id, sessionId),
+        eq(attendanceSessions.teacherId, req.user.id)
+      ),
+    });
+    if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    const records = await db
+      .select({
+        recordId: attendanceRecords.id,
+        studentId: attendanceRecords.studentId,
+        studentName: users.fullName,
+        studentEmail: users.email,
+        rollNumber: students.rollNumber,
+        status: attendanceRecords.status,
+        submissionMethod: attendanceRecords.submissionMethod,
+        faceConfidence: attendanceRecords.faceConfidence,
+        environmentConfidence: attendanceRecords.environmentConfidence,
+        livenessScore: attendanceRecords.livenessScore,
+        riskLevel: attendanceRecords.riskLevel,
+        riskFlags: attendanceRecords.riskFlags,
+        submittedAt: attendanceRecords.submittedAt,
+        encryptedImage: attendanceEvidence.encryptedImage,
+        iv: attendanceEvidence.iv,
+        authTag: attendanceEvidence.authTag,
+        mimeType: attendanceEvidence.mimeType,
+        evidenceExpiresAt: attendanceEvidence.expiresAt,
+      })
+      .from(attendanceRecords)
+      .innerJoin(users, eq(attendanceRecords.studentId, users.id))
+      .innerJoin(students, eq(attendanceRecords.studentId, students.userId))
+      .leftJoin(attendanceEvidence, eq(attendanceRecords.id, attendanceEvidence.recordId))
+      .where(eq(attendanceRecords.sessionId, sessionId))
+      .orderBy(desc(attendanceRecords.submittedAt));
+
+    const now = new Date();
+    const items = records.map((r) => {
+      let dataUrl = null;
+      if (r.encryptedImage && r.iv && r.authTag && (!r.evidenceExpiresAt || new Date(r.evidenceExpiresAt) > now)) {
+        try {
+          const b64 = decryptAESGCM(
+            { ciphertext: r.encryptedImage, iv: r.iv, authTag: r.authTag },
+            env.BIOMETRIC_ENCRYPTION_KEY
+          );
+          dataUrl = `data:${r.mimeType || 'image/jpeg'};base64,${b64}`;
+        } catch {
+          dataUrl = null;
+        }
+      }
+      return {
+        recordId: r.recordId,
+        studentId: r.studentId,
+        studentName: r.studentName,
+        studentEmail: r.studentEmail,
+        rollNumber: r.rollNumber,
+        status: r.status,
+        submissionMethod: r.submissionMethod,
+        faceConfidence: r.faceConfidence,
+        environmentConfidence: r.environmentConfidence,
+        livenessScore: r.livenessScore,
+        riskLevel: r.riskLevel,
+        riskFlags: r.riskFlags,
+        submittedAt: r.submittedAt,
+        dataUrl,
+      };
+    });
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'teacher',
+      action: 'FACULTY_VIEWED_SESSION_EVIDENCE_GALLERY',
+      entityType: 'attendance_session',
+      entityId: sessionId,
+      metadata: { recordCount: items.length },
+      req,
+    });
+
+    res.json({ items });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * GET /api/v1/teacher/sessions/:sessionId/roster
  * Lists all students enrolled in the session's batch alongside their current attendance status.
  * Enables alternative/manual fallback attendance for genuine students who cannot pass automated checks.

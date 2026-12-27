@@ -67,7 +67,7 @@ export default function MarkAttendanceScreen() {
 
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
-  const { localDeviceId, deviceBoundHere, profile } = useMobileAuth();
+  const { localDeviceId, deviceBoundHere } = useMobileAuth();
   const router = useRouter();
 
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
@@ -75,7 +75,6 @@ export default function MarkAttendanceScreen() {
   const [torchOn, setTorchOn] = useState(false);
   const [challengeData, setChallengeData] = useState<ChallengePayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [capturePhase, setCapturePhase] = useState<string>('');
   const [result, setResult] = useState<SubmissionResult['record'] | null>(null);
 
   // Anti-tamper guard: invalidate active challenge if student backgrounds/leaves app mid-flow
@@ -137,7 +136,7 @@ export default function MarkAttendanceScreen() {
     }
   };
 
-  const captureAndSubmit = async (manualVerificationRequested = false) => {
+  const captureAndSubmit = async () => {
     if (!cameraRef.current || !challengeData || !localDeviceId) return;
     setSubmitting(true);
     try {
@@ -146,27 +145,17 @@ export default function MarkAttendanceScreen() {
         throw new Error('Device integrity check failed.');
       }
 
-      // Timed 3-frame capture so active liveness motion spans the prompt window
+      // Silently sample a short burst of live frames for temporal liveness & face verification
       const frames: string[] = [];
-      const targetFrames = manualVerificationRequested ? 1 : 3;
-      for (let i = 0; i < targetFrames; i += 1) {
-        setCapturePhase(
-          manualVerificationRequested
-            ? 'Capturing verification photo...'
-            : i === 0
-              ? 'Capturing baseline (1/3)...'
-              : i === 1
-                ? 'Perform challenge now (2/3)...'
-                : 'Completing capture (3/3)...'
-        );
+      for (let i = 0; i < 3; i += 1) {
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
           quality: 0.65,
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        if (i < targetFrames - 1) {
-          await new Promise((r) => setTimeout(r, 650));
+        if (i < 2) {
+          await new Promise((r) => setTimeout(r, 450));
         }
       }
 
@@ -174,7 +163,6 @@ export default function MarkAttendanceScreen() {
         throw new Error('Camera failed to capture frames.');
       }
 
-      setCapturePhase('Signing frames & verifying...');
       const { challenge } = challengeData;
       const signedTimestamp = Math.floor(Date.now() / 1000);
       const framesHash = computeFramesHash(frames);
@@ -194,7 +182,6 @@ export default function MarkAttendanceScreen() {
           signedTimestamp,
           framesHash,
           framesBase64: frames,
-          manualVerificationRequested,
           deviceIntegrity: hardware.deviceIntegrity,
         }),
       });
@@ -214,7 +201,6 @@ export default function MarkAttendanceScreen() {
       }
     } finally {
       setSubmitting(false);
-      setCapturePhase('');
     }
   };
 
@@ -303,43 +289,25 @@ export default function MarkAttendanceScreen() {
             <CameraView ref={cameraRef} style={styles.camera} facing="front" />
             <View style={styles.viewfinderOverlay} pointerEvents="none">
               <View style={styles.ovalGuide} />
-              {submitting && capturePhase.length > 0 && (
+              {submitting && (
                 <View style={styles.phasePill}>
-                  <Text style={styles.phaseText}>{capturePhase}</Text>
+                  <Text style={styles.phaseText}>Verifying live...</Text>
                 </View>
               )}
             </View>
           </View>
 
           <View style={styles.footer}>
-            {!profile?.alternativeVerificationMode && (
-              <TouchableOpacity
-                style={[styles.btn, submitting && { opacity: 0.65 }]}
-                disabled={submitting}
-                onPress={() => captureAndSubmit(false)}
-              >
-                {submitting ? (
-                  <ActivityIndicator color="#FFFFFF" />
-                ) : (
-                  <Text style={styles.btnText}>Verify Face, Room &amp; Submit</Text>
-                )}
-              </TouchableOpacity>
-            )}
             <TouchableOpacity
-              style={[
-                profile?.alternativeVerificationMode ? styles.btn : styles.secondaryBtn,
-                submitting && { opacity: 0.65 },
-              ]}
+              style={[styles.btn, submitting && { opacity: 0.65 }]}
               disabled={submitting}
-              onPress={() => captureAndSubmit(true)}
+              onPress={captureAndSubmit}
             >
-              <Text
-                style={
-                  profile?.alternativeVerificationMode ? styles.btnText : styles.secondaryBtnText
-                }
-              >
-                Submit Photo for Manual Verification
-              </Text>
+              {submitting ? (
+                <ActivityIndicator color="#FFFFFF" />
+              ) : (
+                <Text style={styles.btnText}>Verify &amp; Mark Attendance</Text>
+              )}
             </TouchableOpacity>
           </View>
         </>

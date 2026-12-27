@@ -826,14 +826,13 @@ router.post('/attendance/submit', async (req, res, next) => {
       where: eq(biometricTemplates.studentId, req.user.id),
     });
 
-    if (!biometric && !body.manualVerificationRequested) {
+    if (!biometric) {
       return res.status(400).json({
-        error:
-          'No enrolled facial embedding found. Enroll your face or submit a photo for manual verification.',
+        error: 'No enrolled facial embedding found. Enroll your face in Profile first.',
       });
     }
 
-    if (biometric && !body.manualVerificationRequested && biometric.modelName !== 'yunet+sface-onnx') {
+    if (biometric.modelName !== 'yunet+sface-onnx') {
       return res.status(409).json({
         error:
           'Your facial template was created with an outdated model. Re-enroll your face in Profile -> Enroll Face.',
@@ -850,59 +849,45 @@ router.post('/attendance/submit', async (req, res, next) => {
       hasClassroomReference = Boolean(classroom?.mlProfileReady);
     }
 
-    let mlResult = null;
-    let policy;
-    let submissionMethod = 'mobile_biometric';
+    const referenceEmbedding = JSON.parse(
+      decryptAESGCM(
+        {
+          ciphertext: biometric.encryptedEmbedding,
+          iv: biometric.iv,
+          authTag: biometric.authTag,
+        },
+        env.BIOMETRIC_ENCRYPTION_KEY
+      )
+    );
 
-    if (body.manualVerificationRequested) {
-      submissionMethod = 'mobile_manual_photo';
-      policy = {
-        decision: 'flagged',
-        status: 'flagged',
-        riskLevel: 'medium',
-        riskFlags: ['manual_photo_verification_requested'],
-      };
-    } else {
-      const referenceEmbedding = JSON.parse(
-        decryptAESGCM(
-          {
-            ciphertext: biometric.encryptedEmbedding,
-            iv: biometric.iv,
-            authTag: biometric.authTag,
-          },
-          env.BIOMETRIC_ENCRYPTION_KEY
-        )
-      );
+    // 7. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
+    const mlResult = await runVerificationPipeline({
+      framesBase64: body.framesBase64,
+      referenceEmbedding,
+      classroomId: hasClassroomReference ? session.classroomId : null,
+      livenessChallenge: challengeResult.challenge.livenessChallenge,
+    });
 
-      // 7. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
-      mlResult = await runVerificationPipeline({
-        framesBase64: body.framesBase64,
-        referenceEmbedding,
-        classroomId: hasClassroomReference ? session.classroomId : null,
-        livenessChallenge: challengeResult.challenge.livenessChallenge,
+    // 8. Evaluate independent signals via Policy & Risk Layer
+    const policy = evaluateVerificationPolicy({
+      qrValid: true,
+      deviceSignatureValid: true,
+      mlResult,
+      hasClassroomReference,
+    });
+
+    if (policy.decision === 'retry_required') {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
+      return res.status(422).json({
+        retryRequired: true,
+        message: policy.retryMessage,
+        riskFlags: policy.riskFlags,
       });
-
-      // 8. Evaluate independent signals via Policy & Risk Layer
-      policy = evaluateVerificationPolicy({
-        qrValid: true,
-        deviceSignatureValid: true,
-        mlResult,
-        hasClassroomReference,
-      });
-
-      if (policy.decision === 'retry_required') {
-        await recordFailedVerificationAttempt(session.id, req.user.id);
-        return res.status(422).json({
-          retryRequired: true,
-          message: policy.retryMessage,
-          riskFlags: policy.riskFlags,
-        });
-      }
     }
 
-    const shouldStoreEvidence =
-      (policy.status === 'flagged' || body.manualVerificationRequested) &&
-      Boolean(body.framesBase64[0]);
+    // Store encrypted verification snapshot for ALL mobile submissions (present, flagged, rejected)
+    // so faculty can visually review every student in the session photo gallery.
+    const shouldStoreEvidence = Boolean(body.framesBase64[0]);
     const evidenceExpiresAt = shouldStoreEvidence
       ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
       : null;
@@ -916,17 +901,17 @@ router.post('/attendance/submit', async (req, res, next) => {
         challengeId: body.challengeId,
         challengeKeyEpoch: challengeResult.challenge.keyEpoch,
         status: policy.status,
-        submissionMethod,
+        submissionMethod: 'mobile_biometric',
         qrValid: true,
         deviceSignatureValid: true,
-        faceMatched: mlResult ? Boolean(mlResult.face?.matched) : null,
-        faceConfidence: mlResult?.face?.confidence ?? null,
-        environmentMatched:
-          mlResult && hasClassroomReference ? Boolean(mlResult.environment?.matched) : null,
-        environmentConfidence:
-          mlResult && hasClassroomReference ? mlResult.environment?.confidence ?? null : null,
-        livenessPassed: mlResult ? Boolean(mlResult.liveness?.passed) : null,
-        livenessScore: mlResult?.liveness?.score ?? null,
+        faceMatched: Boolean(mlResult.face?.matched),
+        faceConfidence: mlResult.face?.confidence ?? null,
+        environmentMatched: hasClassroomReference ? Boolean(mlResult.environment?.matched) : null,
+        environmentConfidence: hasClassroomReference
+          ? mlResult.environment?.confidence ?? null
+          : null,
+        livenessPassed: Boolean(mlResult.liveness?.passed),
+        livenessScore: mlResult.liveness?.score ?? null,
         livenessChallengeType: challengeResult.challenge.livenessChallenge,
         riskLevel: policy.riskLevel,
         riskFlags: policy.riskFlags,

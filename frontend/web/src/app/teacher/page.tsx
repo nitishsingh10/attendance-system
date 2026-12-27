@@ -98,6 +98,23 @@ interface RosterStudent {
   } | null;
 }
 
+interface GalleryItem {
+  recordId: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  rollNumber: string;
+  status: string;
+  submissionMethod: string;
+  faceConfidence: number | null;
+  environmentConfidence: number | null;
+  livenessScore: number | null;
+  riskLevel: string;
+  riskFlags: string[];
+  submittedAt: string;
+  dataUrl: string | null;
+}
+
 export default function TeacherDashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
@@ -135,6 +152,14 @@ export default function TeacherDashboardPage() {
     expiresAt: string;
   } | null>(null);
   const [loadingEvidence, setLoadingEvidence] = useState(false);
+
+  // Full session photo review gallery modal (all students who tried to mark attendance)
+  const [galleryModal, setGalleryModal] = useState<{
+    sessionId: string;
+    title: string;
+    items: GalleryItem[];
+  } | null>(null);
+  const [loadingGallery, setLoadingGallery] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -321,10 +346,47 @@ export default function TeacherDashboardPage() {
         body: JSON.stringify({ decision }),
       });
       if (evidenceModal?.recordId === recordId) setEvidenceModal(null);
+      if (galleryModal) {
+        setGalleryModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                items: prev.items.map((item) =>
+                  item.recordId === recordId ? { ...item, status: decision } : item
+                ),
+              }
+            : null
+        );
+      }
       await loadReviewQueue(reviewFilter);
       if (rosterModalSessionId) await openRosterModal(rosterModalSessionId);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Review update failed');
+    }
+  };
+
+  const openSessionGallery = async (s: TeacherSession) => {
+    setError(null);
+    setLoadingGallery(true);
+    setGalleryModal({
+      sessionId: s.id,
+      title: `${s.subjectCode} — ${s.batchCode}`,
+      items: [],
+    });
+    try {
+      const res = await apiFetch<{ items: GalleryItem[] }>(
+        `/api/v1/teacher/sessions/${s.id}/evidence-gallery`
+      );
+      setGalleryModal({
+        sessionId: s.id,
+        title: `${s.subjectCode} — ${s.batchCode}`,
+        items: res.items,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load session photos');
+      setGalleryModal(null);
+    } finally {
+      setLoadingGallery(false);
     }
   };
 
@@ -571,11 +633,19 @@ export default function TeacherDashboardPage() {
                             )}
                             <button
                               type="button"
+                              onClick={() => openSessionGallery(s)}
+                              className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-800"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              Review Photos
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => openRosterModal(s.id)}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                             >
                               <Users className="h-3.5 w-3.5" />
-                              Roster / Manual
+                              Roster
                             </button>
                           </td>
                         </tr>
@@ -1007,6 +1077,141 @@ export default function TeacherDashboardPage() {
                 Reject (Absent)
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Session Photo Review Gallery Modal (all students who tried to mark attendance) */}
+      {galleryModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+          <div className="max-h-[90vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Attendance Photo Review — {galleryModal.title}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  All student capture photos from this session. Visually verify and override any
+                  submission below.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGalleryModal(null)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {loadingGallery ? (
+              <p className="py-12 text-center text-sm text-slate-500">
+                Decrypting student photos...
+              </p>
+            ) : galleryModal.items.length === 0 ? (
+              <p className="py-12 text-center text-sm text-slate-500">
+                No students attempted attendance in this session yet.
+              </p>
+            ) : (
+              <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {galleryModal.items.map((item) => {
+                  const statusLabel =
+                    item.status === 'approved'
+                      ? 'Marked as Present'
+                      : item.status === 'rejected'
+                        ? 'Marked Absent'
+                        : 'Flagged';
+                  const statusStyle =
+                    item.status === 'approved'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : item.status === 'rejected'
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200';
+
+                  return (
+                    <div
+                      key={item.recordId}
+                      className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4"
+                    >
+                      <div>
+                        <div className="aspect-[4/3] w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100">
+                          {item.dataUrl ? (
+                            <img
+                              src={item.dataUrl}
+                              alt={item.studentName}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full items-center justify-center px-4 text-center text-xs text-slate-400">
+                              No photo ({item.submissionMethod})
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="mt-3 flex items-start justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-semibold text-slate-900">
+                              {item.studentName}
+                            </p>
+                            <p className="text-xs text-slate-500">{item.rollNumber}</p>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${statusStyle}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+
+                        <p className="mt-2 text-[11px] text-slate-600">
+                          Face:{' '}
+                          {item.faceConfidence !== null
+                            ? `${(item.faceConfidence * 100).toFixed(1)}%`
+                            : 'N/A'}{' '}
+                          • Room:{' '}
+                          {item.environmentConfidence !== null
+                            ? `${(item.environmentConfidence * 100).toFixed(1)}%`
+                            : 'No Ref'}{' '}
+                          • Live:{' '}
+                          {item.livenessScore !== null
+                            ? `${(item.livenessScore * 100).toFixed(1)}%`
+                            : 'N/A'}
+                        </p>
+
+                        {item.riskFlags.length > 0 && (
+                          <div className="mt-2 flex flex-wrap gap-1">
+                            {item.riskFlags.map((flag) => (
+                              <span
+                                key={flag}
+                                className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                              >
+                                {flag}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-4 flex gap-2 border-t border-slate-100 pt-3">
+                        <button
+                          type="button"
+                          onClick={() => reviewDecision(item.recordId, 'approved')}
+                          className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          Mark Present
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => reviewDecision(item.recordId, 'rejected')}
+                          className="flex-1 rounded-lg bg-red-600 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
+                        >
+                          Mark Absent
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
