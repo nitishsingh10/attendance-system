@@ -3,10 +3,15 @@
  */
 import { env } from './config/env.js';
 import { createApp } from './app.js';
+import { runMigrations } from './db/migrate.js';
 import { startRetentionWorker } from './queues/retentionQueue.js';
 import { pool } from './db/index.js';
 import { redis } from './services/redisService.js';
 import { logger } from './utils/logger.js';
+
+if (process.env.AUTO_MIGRATE === 'true') {
+  await runMigrations();
+}
 
 const app = createApp();
 const worker = startRetentionWorker();

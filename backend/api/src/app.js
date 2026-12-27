@@ -26,12 +26,25 @@ export function createApp() {
   app.use(attachRequestId);
   app.use(helmet());
 
-  const allowedOrigins = env.APP_ORIGIN.split(',').map((o) => o.trim());
+  const allowedOrigins = env.APP_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+  const isOriginAllowed = (origin) => {
+    if (!origin) return true; // Mobile native requests & server-to-server
+    return allowedOrigins.some((pattern) => {
+      if (pattern === '*') return true;
+      if (pattern.includes('*')) {
+        const regex = new RegExp(
+          `^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+')}$`
+        );
+        return regex.test(origin);
+      }
+      return pattern === origin;
+    });
+  };
+
   app.use(
     cors({
       origin: (origin, callback) => {
-        // Mobile native requests & curl have no Origin header
-        if (!origin || allowedOrigins.includes(origin)) {
+        if (isOriginAllowed(origin)) {
           return callback(null, true);
         }
         return callback(new Error(`Origin ${origin} not allowed by CORS`));
