@@ -72,6 +72,7 @@ export default function MarkAttendanceScreen() {
 
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
   const [scanLock, setScanLock] = useState(false);
+  const [syncingQr, setSyncingQr] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [challengeData, setChallengeData] = useState<ChallengePayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -96,16 +97,19 @@ export default function MarkAttendanceScreen() {
   const handleBarcodeScanned = async (scan: BarcodeScanningResult) => {
     if (scanLock || step !== 'scan_qr') return;
     const raw = scan.data?.trim() || '';
-    const match = raw.match(/pwatt:\/\/session\/([A-Za-z0-9_-]+)/);
+    // Expect rotating QR format: pwatt://q/<sessionPublicCode>.<slot>.<mac>
+    const match = raw.match(/^pwatt:\/\/q\/([A-Za-z0-9_-]+)\.(\d+\.[0-9a-fA-F]{16})$/);
     if (!match) return;
 
     const sessionPublicCode = match[1];
+    const qrToken = match[2];
     if (!localDeviceId || !deviceBoundHere) {
       Alert.alert('Device Not Bound', 'Bind this device in Profile before marking attendance.');
       return;
     }
 
     setScanLock(true);
+    setSyncingQr(false);
     try {
       const hardware = await getDeviceHardwareBinding();
       if (hardware.deviceIntegrity.isRooted) {
@@ -121,6 +125,7 @@ export default function MarkAttendanceScreen() {
           method: 'POST',
           body: JSON.stringify({
             deviceId: localDeviceId,
+            qrToken,
             deviceFingerprint: hardware.deviceFingerprint,
             deviceIntegrity: hardware.deviceIntegrity,
           }),
@@ -130,7 +135,14 @@ export default function MarkAttendanceScreen() {
       setChallengeData(payload);
       setStep('capture_biometric');
     } catch (err) {
-      Alert.alert('QR Error', err instanceof Error ? err.message : 'Unable to start challenge', [
+      const e = err as Error & { code?: string };
+      if (e.code === 'QR_TOKEN_EXPIRED') {
+        // Frame rotated mid-scan — silently unlock after 150ms to catch the next live frame
+        setSyncingQr(true);
+        setTimeout(() => setScanLock(false), 150);
+        return;
+      }
+      Alert.alert('QR Error', e.message || 'Unable to start challenge', [
         { text: 'Retry Scan', onPress: () => setScanLock(false) },
       ]);
     }
@@ -257,6 +269,11 @@ export default function MarkAttendanceScreen() {
                 <View style={[styles.corner, styles.bl]} />
                 <View style={[styles.corner, styles.br]} />
               </View>
+              {syncingQr && (
+                <View style={styles.phasePill}>
+                  <Text style={styles.phaseText}>Syncing live QR...</Text>
+                </View>
+              )}
             </View>
           </View>
 

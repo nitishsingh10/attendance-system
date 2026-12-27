@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { CheckCircle2, Clock, XCircle } from 'lucide-react';
 import { API_BASE_URL, getStoredToken } from '@/lib/api';
@@ -21,10 +21,9 @@ export interface ActiveSessionMeta {
 
 /**
  * Minimal Teacher Live QR Display:
- * - Shows ONLY class info, active session countdown timer, and the Stable-QR image.
- * - Rotating cryptographic keys happen silently in Redis on the backend without
- *   cluttering the screen or changing the QR matrix.
- * - Automatically switches to an "Attendance Ended" state when the timer hits 00:00.
+ * - Shows ONLY class info, active session countdown timer, and a live 1-second
+ *   rotating QR credential (`pwatt://q/<code_>.<slot>.<mac>`) valid for <= 1.8s.
+ * - Renders synchronously onto a persistent HTML5 <canvas> for zero-flicker transitions.
  */
 export function LiveQrProjector({
   session,
@@ -39,21 +38,25 @@ export function LiveQrProjector({
   onSessionEnded?: () => void;
   onClose: () => void;
 }) {
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [activePayload, setActivePayload] = useState<string>(qrPayload);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(session.remainingSeconds);
   const [status, setStatus] = useState<string>(session.status);
 
-  // Render QR image ONCE from the immutable `qrPayload`
+  const isEnded = status !== 'active' || remainingSeconds <= 0;
+
+  // Render live QR directly onto <canvas> on every 1-second payload rotation
   useEffect(() => {
-    QRCode.toDataURL(qrPayload, {
-      width: 340,
+    if (isEnded || !activePayload || !canvasRef.current) return;
+    QRCode.toCanvas(canvasRef.current, activePayload, {
+      width: 320,
       margin: 2,
       errorCorrectionLevel: 'M',
       color: { dark: '#0F172A', light: '#FFFFFF' },
-    }).then(setQrDataUrl);
-  }, [qrPayload]);
+    }).catch(() => null);
+  }, [activePayload, isEnded]);
 
-  // Local 1s countdown fallback so timer never freezes between SSE ticks
+  // Local 1s countdown fallback so timer stays smooth
   useEffect(() => {
     if (status !== 'active') return;
     const timer = setInterval(() => {
@@ -69,7 +72,7 @@ export function LiveQrProjector({
     return () => clearInterval(timer);
   }, [status, onSessionEnded]);
 
-  // Subscribe to Server-Sent Events for authoritative server countdown & session status
+  // Subscribe to Server-Sent Events pushing the 1-second rotating QR payload & countdown
   useEffect(() => {
     const token = getStoredToken();
     if (!token) return;
@@ -84,6 +87,9 @@ export function LiveQrProjector({
         const data = JSON.parse(event.data);
         setRemainingSeconds(data.remainingSeconds);
         setStatus(data.status);
+        if (data.qrPayload) {
+          setActivePayload(data.qrPayload);
+        }
         if (data.status !== 'active' || data.remainingSeconds <= 0) {
           setStatus('ended');
           onSessionEnded?.();
@@ -97,7 +103,6 @@ export function LiveQrProjector({
     return () => source.close();
   }, [session.sessionPublicCode, onSessionEnded]);
 
-  const isEnded = status !== 'active' || remainingSeconds <= 0;
   const mins = Math.floor(remainingSeconds / 60);
   const secs = remainingSeconds % 60;
   const formattedTimer = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
@@ -124,10 +129,10 @@ export function LiveQrProjector({
           {session.subjectName}
         </h2>
 
-        {/* QR Code or Attendance Ended State */}
+        {/* Live Sub-2s Rotating QR Canvas or Attendance Ended State */}
         <div className="mt-6 flex justify-center">
           {isEnded ? (
-            <div className="flex h-72 w-72 flex-col items-center justify-center rounded-2xl border-2 border-slate-200 bg-slate-50 px-6">
+            <div className="flex h-80 w-80 flex-col items-center justify-center rounded-2xl border-2 border-slate-200 bg-slate-50 px-6">
               <CheckCircle2 className="h-12 w-12 text-slate-700" />
               <p className="mt-4 text-lg font-bold text-slate-900">Attendance Ended</p>
               <p className="mt-1 text-xs text-slate-500">
@@ -135,18 +140,8 @@ export function LiveQrProjector({
               </p>
             </div>
           ) : (
-            <div className="rounded-2xl border-2 border-slate-200 bg-white p-4">
-              {qrDataUrl ? (
-                <img
-                  src={qrDataUrl}
-                  alt="Attendance Session QR Code"
-                  className="h-72 w-72 select-none"
-                />
-              ) : (
-                <div className="flex h-72 w-72 items-center justify-center text-sm text-slate-400">
-                  Generating QR...
-                </div>
-              )}
+            <div className="rounded-2xl border-2 border-slate-200 bg-white p-3">
+              <canvas ref={canvasRef} className="h-80 w-80 select-none" />
             </div>
           )}
         </div>

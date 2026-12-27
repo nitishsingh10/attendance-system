@@ -13,6 +13,11 @@ import {
 } from '../src/services/cryptoService.js';
 import { resolveRoleFromEmail } from '../src/services/googleAuthService.js';
 import { evaluateVerificationPolicy } from '../src/services/riskPolicyService.js';
+import {
+  generateRotatingQrFrame,
+  verifyRotatingQrToken,
+  redis,
+} from '../src/services/redisService.js';
 import { env } from '../src/config/env.js';
 
 test('AES-256-GCM encrypts and decrypts biometric vectors with tag integrity', () => {
@@ -139,4 +144,27 @@ test('Risk policy engine evaluates independent signals properly', () => {
   });
   assert.equal(diffPerson.decision, 'rejected');
   assert.ok(diffPerson.riskFlags.includes('different_person_or_severe_mismatch'));
+});
+
+test('Sub-2-second rotating QR credential validates live frames and rejects screenshots >1.8s', async () => {
+  const sessionId = '11111111-2222-3333-4444-555555555555';
+  const t0 = 1798480520000;
+  const frame = generateRotatingQrFrame(sessionId, 'SESS-ABC123', t0);
+  assert.ok(frame.qrPayload.startsWith('pwatt://q/SESS-ABC123.'));
+
+  // Valid immediately and up to 1.8s later
+  assert.equal(verifyRotatingQrToken(sessionId, frame.qrToken, t0 + 900).valid, true);
+  assert.equal(verifyRotatingQrToken(sessionId, frame.qrToken, t0 + 1800).valid, true);
+
+  // Expired after 1.8s (blocks WhatsApp/screenshot sharing)
+  const expired = verifyRotatingQrToken(sessionId, frame.qrToken, t0 + 1900);
+  assert.equal(expired.valid, false);
+  assert.equal(expired.reason, 'qr_token_expired');
+
+  // Tampered MAC fails
+  const tampered = verifyRotatingQrToken(sessionId, `${frame.slot}.0000000000000000`, t0 + 100);
+  assert.equal(tampered.valid, false);
+  assert.equal(tampered.reason, 'invalid_qr_token_mac');
+
+  await redis.quit();
 });

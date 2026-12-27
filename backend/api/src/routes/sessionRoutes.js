@@ -30,6 +30,8 @@ import {
   getOrRotateSessionKey,
   issueAttendanceChallenge,
   isSessionAttemptLocked,
+  generateRotatingQrFrame,
+  verifyRotatingQrToken,
 } from '../services/redisService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
@@ -139,9 +141,10 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
       })
       .returning();
 
-    // Prime the initial rotating cryptographic key in Redis
+    // Prime the initial rotating cryptographic key & current 1-second QR frame
     const keyInfo = await getOrRotateSessionKey(created.id, created.keyRotationSeconds);
     const fullSession = await loadAndRefreshSession(eq(attendanceSessions.id, created.id));
+    const qrFrame = generateRotatingQrFrame(fullSession.id, fullSession.sessionPublicCode);
 
     await logAudit({
       actorId: req.user.id,
@@ -159,7 +162,7 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
 
     res.status(201).json({
       session: fullSession,
-      qrPayload: `pwatt://session/${fullSession.sessionPublicCode}`,
+      qrPayload: qrFrame.qrPayload,
       keyRotation: {
         epoch: keyInfo.epoch,
         secondsUntilRotation: keyInfo.secondsUntilRotation,
@@ -191,6 +194,10 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
       session.status === 'active'
         ? await getOrRotateSessionKey(session.id, session.keyRotationSeconds)
         : null;
+    const qrFrame =
+      session.status === 'active'
+        ? generateRotatingQrFrame(session.id, session.sessionPublicCode)
+        : null;
 
     const [submissionStats] = await db
       .select({ count: sql`count(*)::int` })
@@ -213,7 +220,7 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
         remainingSeconds,
         durationSeconds: session.durationSeconds,
       },
-      qrPayload: `pwatt://session/${session.sessionPublicCode}`,
+      qrPayload: qrFrame ? qrFrame.qrPayload : null,
       keyRotation: keyInfo
         ? {
             epoch: keyInfo.epoch,
@@ -256,25 +263,36 @@ router.get('/:code/qr-stream', async (req, res) => {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
+    let closed = false;
+    let timerId = null;
+
     const pushState = async () => {
+      if (closed) return;
       const current = await loadAndRefreshSession(eq(attendanceSessions.id, session.id));
+      const nowMs = Date.now();
       const remainingSeconds = Math.max(
         0,
-        Math.ceil((new Date(current.expiresAt).getTime() - Date.now()) / 1000)
+        Math.ceil((new Date(current.expiresAt).getTime() - nowMs) / 1000)
       );
       const keyInfo =
         current.status === 'active'
           ? await getOrRotateSessionKey(current.id, current.keyRotationSeconds)
+          : null;
+      const qrFrame =
+        current.status === 'active'
+          ? generateRotatingQrFrame(current.id, current.sessionPublicCode, nowMs)
           : null;
       const [stats] = await db
         .select({ count: sql`count(*)::int` })
         .from(attendanceRecords)
         .where(eq(attendanceRecords.sessionId, current.id));
 
+      if (closed) return;
       res.write(
         `data: ${JSON.stringify({
           status: current.status,
           remainingSeconds,
+          qrPayload: qrFrame?.qrPayload ?? null,
           keyEpoch: keyInfo?.epoch ?? null,
           secondsUntilRotation: keyInfo?.secondsUntilRotation ?? 0,
           submissionsCount: stats?.count ?? 0,
@@ -282,14 +300,21 @@ router.get('/:code/qr-stream', async (req, res) => {
       );
 
       if (current.status !== 'active') {
-        clearInterval(interval);
+        closed = true;
         res.end();
+        return;
       }
+
+      // Align next tick to ~25ms past the next 1-second boundary so each QR frame gets its full scan window
+      const msToNextSlot = 1000 - (Date.now() % 1000) + 25;
+      timerId = setTimeout(pushState, msToNextSlot);
     };
 
+    req.on('close', () => {
+      closed = true;
+      if (timerId) clearTimeout(timerId);
+    });
     await pushState();
-    const interval = setInterval(pushState, 1000);
-    req.on('close', () => clearInterval(interval));
   } catch {
     res.status(401).end();
   }
@@ -353,6 +378,7 @@ router.post(
       const body = z
         .object({
           deviceId: z.string().uuid(),
+          qrToken: z.string().min(8).max(64),
           deviceFingerprint: z.string().min(4).max(200).optional(),
           deviceIntegrity: z
             .object({
@@ -382,6 +408,19 @@ router.post(
       if (!session) return res.status(404).json({ error: 'Attendance session not found.' });
       if (session.status !== 'active') {
         return res.status(410).json({ error: 'This attendance session has already ended.' });
+      }
+
+      // Enforce sub-2-second rotating QR credential validity (blocks WhatsApp/screenshot sharing)
+      const qrCheck = verifyRotatingQrToken(session.id, body.qrToken);
+      if (!qrCheck.valid) {
+        const status = qrCheck.reason === 'qr_token_expired' ? 410 : 401;
+        return res.status(status).json({
+          error:
+            qrCheck.reason === 'qr_token_expired'
+              ? 'QR credential expired. Scan the live screen.'
+              : 'Invalid QR credential.',
+          code: qrCheck.reason === 'qr_token_expired' ? 'QR_TOKEN_EXPIRED' : 'QR_TOKEN_INVALID',
+        });
       }
 
       if (await isSessionAttemptLocked(session.id, req.user.id)) {

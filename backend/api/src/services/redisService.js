@@ -30,6 +30,70 @@ redis.on('error', (err) => {
 
 const LIVENESS_PROMPTS = ['blink', 'turn_left', 'turn_right', 'smile'];
 
+// Sub-2-second anti-share QR parameters:
+// Visual QR rotates every 1,000 ms; server rejects any QR frame older than 1,800 ms.
+export const QR_FRAME_STEP_MS = 1000;
+export const QR_FRAME_MAX_AGE_MS = 1800;
+
+function computeQrFrameMac(sessionId, slot) {
+  return crypto
+    .createHmac('sha256', env.QR_SIGNING_SECRET)
+    .update(`qr:${sessionId}:${slot}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
+ * Generates the current 1-second rotating QR payload (`pwatt://q/<code_>.<slot>.<mac>`).
+ * Compact (~51 chars) so mobile cameras lock in <150ms while expiring in <=1.8s.
+ */
+export function generateRotatingQrFrame(sessionId, sessionPublicCode, nowMs = Date.now()) {
+  const slot = Math.floor(nowMs / QR_FRAME_STEP_MS);
+  const mac = computeQrFrameMac(sessionId, slot);
+  const qrToken = `${slot}.${mac}`;
+  return {
+    slot,
+    mac,
+    qrToken,
+    qrPayload: `pwatt://q/${sessionPublicCode}.${qrToken}`,
+  };
+}
+
+/**
+ * Verifies a scanned rotating QR credential (`<slot>.<mac>`) against:
+ * 1. HMAC integrity bound to `sessionId` and `slot`
+ * 2. Strict < 1.8 second lifetime from slot start (prevents photo/WhatsApp sharing)
+ */
+export function verifyRotatingQrToken(sessionId, qrToken, nowMs = Date.now()) {
+  if (!qrToken || typeof qrToken !== 'string') {
+    return { valid: false, reason: 'missing_qr_token' };
+  }
+  const parts = qrToken.trim().split('.');
+  if (parts.length !== 2) {
+    return { valid: false, reason: 'malformed_qr_token' };
+  }
+  const [slotStr, mac] = parts;
+  if (!/^\d+$/.test(slotStr) || !/^[0-9a-f]{16}$/i.test(mac)) {
+    return { valid: false, reason: 'malformed_qr_token' };
+  }
+
+  const slot = Number(slotStr);
+  const expectedMac = computeQrFrameMac(sessionId, slot);
+  const a = Buffer.from(mac.toLowerCase(), 'utf8');
+  const b = Buffer.from(expectedMac, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false, reason: 'invalid_qr_token_mac' };
+  }
+
+  const slotStartMs = slot * QR_FRAME_STEP_MS;
+  const ageMs = nowMs - slotStartMs;
+  if (ageMs < -1000 || ageMs > QR_FRAME_MAX_AGE_MS) {
+    return { valid: false, reason: 'qr_token_expired' };
+  }
+
+  return { valid: true, slot, ageMs };
+}
+
 /**
  * Returns the active rotating cryptographic key for an attendance session.
  * Automatically rotates whenever the current epoch window elapses.
