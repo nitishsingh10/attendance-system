@@ -286,8 +286,23 @@ export default function TeacherDashboardPage() {
   const endSession = async (sessionId: string) => {
     try {
       await apiFetch(`/api/v1/sessions/${sessionId}/end`, { method: 'POST' });
+      const closedSession = projectorData?.session;
       setProjectorData(null);
       await loadAll();
+      if (closedSession) {
+        await openSessionGallery({
+          id: closedSession.id,
+          sessionPublicCode: closedSession.sessionPublicCode,
+          status: 'ended',
+          durationSeconds: closedSession.durationSeconds,
+          startedAt: new Date().toISOString(),
+          expiresAt: new Date().toISOString(),
+          subjectCode: closedSession.subjectCode,
+          subjectName: closedSession.subjectName,
+          batchCode: closedSession.batchCode,
+          classroomCode: closedSession.classroomCode || null,
+        });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to end session');
     }
@@ -929,6 +944,22 @@ export default function TeacherDashboardPage() {
           qrPayload={projectorData.qrPayload}
           onEndSession={endSession}
           onSessionEnded={loadAll}
+          onReviewPhotos={() => {
+            const s = projectorData.session;
+            setProjectorData(null);
+            openSessionGallery({
+              id: s.id,
+              sessionPublicCode: s.sessionPublicCode,
+              status: 'ended',
+              durationSeconds: s.durationSeconds,
+              startedAt: new Date().toISOString(),
+              expiresAt: new Date().toISOString(),
+              subjectCode: s.subjectCode,
+              subjectName: s.subjectName,
+              batchCode: s.batchCode,
+              classroomCode: s.classroomCode || null,
+            });
+          }}
           onClose={() => {
             setProjectorData(null);
             loadAll();

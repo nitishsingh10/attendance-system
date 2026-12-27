@@ -91,31 +91,6 @@ export default function MobileProfileScreen() {
     }
   };
 
-  const withdrawBiometrics = () => {
-    Alert.alert(
-      'Delete Biometric Template?',
-      'This removes your encrypted facial template and switches your account to manual faculty verification.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete Template',
-          style: 'destructive',
-          onPress: async () => {
-            setBusy(true);
-            try {
-              await mobileFetch('/api/v1/student/biometrics/withdraw', { method: 'POST' });
-              await refresh();
-            } catch (err) {
-              Alert.alert('Error', err instanceof Error ? err.message : 'Withdrawal failed');
-            } finally {
-              setBusy(false);
-            }
-          },
-        },
-      ]
-    );
-  };
-
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
       <ScrollView contentContainerStyle={styles.scroll}>
@@ -164,7 +139,7 @@ export default function MobileProfileScreen() {
               ? `${activeDevice?.deviceName} • Ed25519 SecureStore`
               : activeDevice
                 ? `Bound to "${activeDevice.deviceName}". Request Admin reset to switch phones.`
-                : 'Bind this phone to cryptographically sign attendance challenges and camera frames.'}
+                : 'Bind this phone to cryptographically sign QR challenges and verification photos.'}
           </Text>
 
           {activeDevice?.publicKeyFingerprint && (
@@ -188,53 +163,6 @@ export default function MobileProfileScreen() {
               <Text style={styles.outlineBtnText}>Request Device Replacement</Text>
             </TouchableOpacity>
           ) : null}
-        </View>
-
-        {/* Biometrics & Privacy Card */}
-        <View style={styles.card}>
-          <View style={styles.rowBetween}>
-            <Text style={styles.sectionHeading}>Facial Biometrics</Text>
-            <View
-              style={[
-                styles.statusBadge,
-                { backgroundColor: profile?.faceEnrolled ? Colors.emeraldBg : Colors.slateBadge },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.statusText,
-                  { color: profile?.faceEnrolled ? Colors.emeraldText : Colors.textSecondary },
-                ]}
-              >
-                {profile?.faceEnrolled
-                  ? 'ENROLLED'
-                  : profile?.alternativeVerificationMode
-                    ? 'MANUAL'
-                    : 'PENDING'}
-              </Text>
-            </View>
-          </View>
-
-          <Text style={styles.cardSub}>
-            {profile?.faceEnrolled
-              ? 'AES-256-GCM encrypted embedding stored on server.'
-              : 'Enroll your face once to verify classroom attendance.'}
-          </Text>
-
-          <TouchableOpacity
-            style={styles.primaryBtn}
-            onPress={() => router.push('/enroll-face')}
-          >
-            <Text style={styles.primaryBtnText}>
-              {profile?.faceEnrolled ? 'Re-Enroll Face' : 'Enroll Face Now'}
-            </Text>
-          </TouchableOpacity>
-
-          {profile?.faceEnrolled && (
-            <TouchableOpacity style={styles.dangerBtn} disabled={busy} onPress={withdrawBiometrics}>
-              <Text style={styles.dangerBtnText}>Delete Biometric Template</Text>
-            </TouchableOpacity>
-          )}
         </View>
 
         <TouchableOpacity
@@ -343,14 +271,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   outlineBtnText: { color: Colors.textPrimary, fontSize: 13, fontWeight: '600' },
-  dangerBtn: {
-    marginTop: 10,
-    backgroundColor: Colors.redBg,
-    borderRadius: 12,
-    paddingVertical: 12,
-    alignItems: 'center',
-  },
-  dangerBtnText: { color: Colors.redText, fontSize: 13, fontWeight: '700' },
   modalOverlay: {
     flex: 1,
     backgroundColor: 'rgba(15, 23, 42, 0.6)',

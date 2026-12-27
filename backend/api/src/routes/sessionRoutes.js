@@ -401,13 +401,6 @@ router.post(
         });
       }
 
-      if (!studentRow.faceEnrolled && !studentRow.alternativeVerificationMode) {
-        return res.status(400).json({
-          error: 'Complete facial enrollment in the mobile app before marking attendance.',
-          code: 'FACE_NOT_ENROLLED',
-        });
-      }
-
       const device = await db.query.devices.findFirst({
         where: and(
           eq(devices.id, body.deviceId),

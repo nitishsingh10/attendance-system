@@ -53,7 +53,7 @@ const envSchema = z.object({
   QR_KEY_ROTATION_SECONDS: z.coerce.number().int().min(3).max(60).default(10),
   CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(10).max(120).default(30),
   BIOMETRIC_RETENTION_DAYS: z.coerce.number().int().min(30).max(1825).default(365),
-  EVIDENCE_RETENTION_HOURS: z.coerce.number().int().min(1).max(720).default(72),
+  EVIDENCE_RETENTION_HOURS: z.coerce.number().int().min(1).max(720).default(24),
 });
 
 // Parse and validate the environment variables against the schema

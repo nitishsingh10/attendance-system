@@ -31,12 +31,14 @@ export function LiveQrProjector({
   qrPayload,
   onEndSession,
   onSessionEnded,
+  onReviewPhotos,
   onClose,
 }: {
   session: ActiveSessionMeta;
   qrPayload: string;
   onEndSession: (sessionId: string) => Promise<void>;
   onSessionEnded?: () => void;
+  onReviewPhotos?: () => void;
   onClose: () => void;
 }) {
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -166,7 +168,7 @@ export function LiveQrProjector({
         </div>
 
         <div className="mt-8 flex items-center justify-center gap-3">
-          {!isEnded && (
+          {!isEnded ? (
             <button
               type="button"
               onClick={() => onEndSession(session.id)}
@@ -175,6 +177,16 @@ export function LiveQrProjector({
               <XCircle className="h-4 w-4" />
               End Session
             </button>
+          ) : (
+            onReviewPhotos && (
+              <button
+                type="button"
+                onClick={onReviewPhotos}
+                className="rounded-lg bg-blue-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-800"
+              >
+                Review All Student Photos
+              </button>
+            )
           )}
           <button
             type="button"

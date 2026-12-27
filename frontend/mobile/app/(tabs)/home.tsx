@@ -57,18 +57,13 @@ export default function MobileHomeScreen() {
     setRefreshing(false);
   };
 
-  const faceReady = Boolean(profile?.faceEnrolled || profile?.alternativeVerificationMode);
-  const readyToMark = deviceBoundHere && faceReady;
+  const readyToMark = deviceBoundHere;
 
   const lowAttendanceCourses = (summary?.courses || []).filter(
     (c) => c.standing === 'Poor' || c.standing === 'Warning'
   );
 
-  const ctaLabel = !deviceBoundHere
-    ? 'Register This Device'
-    : !faceReady
-      ? 'Complete Face Setup'
-      : 'Scan QR & Mark Attendance';
+  const ctaLabel = !deviceBoundHere ? 'Register This Device' : 'Scan QR & Mark Attendance';
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
@@ -91,7 +86,6 @@ export default function MobileHomeScreen() {
           ctaLabel={ctaLabel}
           onPressCta={() => {
             if (!deviceBoundHere) router.push('/(tabs)/profile');
-            else if (!faceReady) router.push('/enroll-face');
             else router.push('/mark-attendance');
           }}
         />
@@ -100,14 +94,14 @@ export default function MobileHomeScreen() {
           <StatTile
             label="Attended"
             value={summary?.overall.attended ?? 0}
-            hint="Approved"
+            hint="Present"
             icon="checkmark-circle-outline"
             accentColor={Colors.emeraldText}
           />
           <StatTile
             label="Missed"
             value={summary?.overall.missed ?? 0}
-            hint="Unverified"
+            hint="Absent"
             icon="close-circle-outline"
             accentColor={Colors.redText}
           />
@@ -119,21 +113,15 @@ export default function MobileHomeScreen() {
             accentColor={deviceBoundHere ? Colors.primaryBlue : Colors.amberText}
           />
           <StatTile
-            label="Face ID"
-            value={
-              profile?.faceEnrolled
-                ? 'Enrolled'
-                : profile?.alternativeVerificationMode
-                  ? 'Manual'
-                  : 'Pending'
-            }
-            hint="Encrypted"
-            icon="scan-outline"
-            accentColor={faceReady ? Colors.emeraldText : Colors.amberText}
+            label="Photo Proof"
+            value="24h"
+            hint="Faculty review"
+            icon="camera-outline"
+            accentColor={Colors.primaryBlue}
           />
         </View>
 
-        {(!deviceBoundHere || !faceReady || lowAttendanceCourses.length > 0) && (
+        {(!deviceBoundHere || lowAttendanceCourses.length > 0) && (
           <>
             <Text style={styles.sectionTitle}>Action Required</Text>
             <View style={styles.alertsContainer}>
@@ -144,15 +132,6 @@ export default function MobileHomeScreen() {
                   title="Device Binding Required"
                   subtitle="Bind this physical phone in Profile before marking attendance."
                   onPress={() => router.push('/(tabs)/profile')}
-                />
-              )}
-              {!faceReady && (
-                <AlertBanner
-                  icon="scan-outline"
-                  iconColor={Colors.primaryBlue}
-                  title="Facial Enrollment Pending"
-                  subtitle="Capture your encrypted face template in 10 seconds."
-                  onPress={() => router.push('/enroll-face')}
                 />
               )}
               {lowAttendanceCourses.map((c) => (

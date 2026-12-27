@@ -10,7 +10,6 @@ import { sql } from 'drizzle-orm';
 import { env } from './config/env.js';
 import { db } from './db/index.js';
 import { redis } from './services/redisService.js';
-import { checkMlHealth } from './services/mlClientService.js';
 import { attachRequestId, notFoundHandler, globalErrorHandler } from './middleware/errorHandler.js';
 
 import authRoutes from './routes/authRoutes.js';
@@ -67,7 +66,7 @@ export function createApp() {
   );
 
   app.get('/health', async (_req, res) => {
-    const checks = { api: 'ok', postgres: 'unknown', redis: 'unknown', mlService: 'unknown' };
+    const checks = { api: 'ok', postgres: 'unknown', redis: 'unknown', mode: 'lite-photo-review' };
     try {
       await db.execute(sql`SELECT 1`);
       checks.postgres = 'ok';
@@ -79,12 +78,6 @@ export function createApp() {
       checks.redis = pong === 'PONG' ? 'ok' : 'error';
     } catch {
       checks.redis = 'error';
-    }
-    try {
-      const ml = await checkMlHealth();
-      checks.mlService = ml?.status === 'ok' ? 'ok' : 'degraded';
-    } catch {
-      checks.mlService = 'unreachable';
     }
 
     const healthy = checks.postgres === 'ok' && checks.redis === 'ok';

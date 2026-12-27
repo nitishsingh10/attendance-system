@@ -27,20 +27,6 @@ services:
       timeout: 5s
       retries: 10
 
-  ml-service:
-    build:
-      context: ./backend/ml-service
-    restart: unless-stopped
-    env_file:
-      - ./backend/ml-service/.env
-    environment:
-      ML_HOST: 0.0.0.0
-      ML_PORT: 8000
-    volumes:
-      - ./backend/ml-service/data:/app/data
-    ports:
-      - "8000:8000"
-
   api:
     build:
       context: ./backend/api
@@ -50,14 +36,13 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      ml-service:
-        condition: service_started
     env_file:
       - ./backend/api/.env
     environment:
+      AUTO_MIGRATE: "true"
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres_change_me}@postgres:5432/pw_attendance_db
       REDIS_URL: redis://redis:6379
-      ML_SERVICE_URL: http://ml-service:8000
+      EVIDENCE_RETENTION_HOURS: "24"
     ports:
       - "4000:4000"
 

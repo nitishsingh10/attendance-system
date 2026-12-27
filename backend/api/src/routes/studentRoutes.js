@@ -37,8 +37,6 @@ import {
   isSessionAttemptLocked,
   recordFailedVerificationAttempt,
 } from '../services/redisService.js';
-import { enrollFaceEmbedding, runVerificationPipeline } from '../services/mlClientService.js';
-import { evaluateVerificationPolicy } from '../services/riskPolicyService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 
@@ -515,101 +513,13 @@ router.post('/device/reset-request', async (req, res, next) => {
 
 // --- Facial Biometric Enrollment & Withdrawal ---
 
-router.post('/biometrics/enroll', async (req, res, next) => {
-  try {
-    if (req.headers['x-client-platform'] !== 'mobile-app') {
-      return res.status(403).json({ error: 'Facial enrollment must be performed in the Mobile App.' });
-    }
-
-    const body = z
-      .object({
-        imagesBase64: z.array(z.string().min(100)).min(1).max(5),
-      })
-      .parse(req.body);
-
-    const studentRow = await db.query.students.findFirst({
-      where: eq(students.userId, req.user.id),
-    });
-    if (!studentRow?.biometricConsentGiven) {
-      return res.status(403).json({
-        error: 'Biometric consent is required before enrolling facial embeddings.',
-      });
-    }
-
-    // Generate facial embedding in the isolated ML service (raw frames discarded immediately)
-    const mlRes = await enrollFaceEmbedding(body.imagesBase64);
-
-    // Encrypt embedding vector at rest using AES-256-GCM
-    const encrypted = encryptAESGCM(
-      JSON.stringify(mlRes.embedding),
-      env.BIOMETRIC_ENCRYPTION_KEY
-    );
-
-    const now = new Date();
-    const retentionExpiresAt = new Date(
-      now.getTime() + env.BIOMETRIC_RETENTION_DAYS * 24 * 3600 * 1000
-    );
-
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(biometricTemplates)
-        .values({
-          studentId: req.user.id,
-          encryptedEmbedding: encrypted.ciphertext,
-          iv: encrypted.iv,
-          authTag: encrypted.authTag,
-          keyVersion: 'v1',
-          modelName: mlRes.model_name,
-          embeddingDim: mlRes.embedding_dim,
-          qualityScore: mlRes.quality_score,
-          retentionExpiresAt,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: biometricTemplates.studentId,
-          set: {
-            encryptedEmbedding: encrypted.ciphertext,
-            iv: encrypted.iv,
-            authTag: encrypted.authTag,
-            modelName: mlRes.model_name,
-            embeddingDim: mlRes.embedding_dim,
-            qualityScore: mlRes.quality_score,
-            retentionExpiresAt,
-            updatedAt: now,
-          },
-        });
-
-      await tx
-        .update(students)
-        .set({
-          faceEnrolled: true,
-          faceEnrolledAt: now,
-          alternativeVerificationMode: false,
-          updatedAt: now,
-        })
-        .where(eq(students.userId, req.user.id));
-    });
-
-    await logAudit({
-      actorId: req.user.id,
-      actorRole: 'student',
-      action: 'STUDENT_FACE_ENROLLED',
-      entityType: 'biometric_template',
-      entityId: req.user.id,
-      metadata: { modelName: mlRes.model_name, qualityScore: mlRes.quality_score },
-      req,
-    });
-
-    res.json({
-      faceEnrolled: true,
-      modelName: mlRes.model_name,
-      qualityScore: mlRes.quality_score,
-      retentionExpiresAt,
-    });
-  } catch (err) {
-    next(err);
-  }
+router.post('/biometrics/enroll', async (_req, res) => {
+  res.status(410).json({
+    error: 'Facial biometric enrollment is disabled in Photo-Review mode.',
+  });
 });
+
+/* Legacy ML enrollment block removed on lite-photo-review branch */
 
 router.post('/biometrics/withdraw', async (req, res, next) => {
   try {
@@ -821,76 +731,10 @@ router.post('/attendance/submit', async (req, res, next) => {
       return res.status(401).json({ error: 'Cryptographic device signature verification failed.' });
     }
 
-    // 5. Fetch & decrypt enrolled biometric embedding (optional if manual photo verification requested)
-    const biometric = await db.query.biometricTemplates.findFirst({
-      where: eq(biometricTemplates.studentId, req.user.id),
-    });
-
-    if (!biometric) {
-      return res.status(400).json({
-        error: 'No enrolled facial embedding found. Enroll your face in Profile first.',
-      });
-    }
-
-    if (biometric.modelName !== 'yunet+sface-onnx') {
-      return res.status(409).json({
-        error:
-          'Your facial template was created with an outdated model. Re-enroll your face in Profile -> Enroll Face.',
-        code: 'REENROLL_REQUIRED',
-      });
-    }
-
-    // 6. Check if classroom reference dataset exists
-    let hasClassroomReference = false;
-    if (session.classroomId) {
-      const classroom = await db.query.classrooms.findFirst({
-        where: eq(classrooms.id, session.classroomId),
-      });
-      hasClassroomReference = Boolean(classroom?.mlProfileReady);
-    }
-
-    const referenceEmbedding = JSON.parse(
-      decryptAESGCM(
-        {
-          ciphertext: biometric.encryptedEmbedding,
-          iv: biometric.iv,
-          authTag: biometric.authTag,
-        },
-        env.BIOMETRIC_ENCRYPTION_KEY
-      )
-    );
-
-    // 7. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
-    const mlResult = await runVerificationPipeline({
-      framesBase64: body.framesBase64,
-      referenceEmbedding,
-      classroomId: hasClassroomReference ? session.classroomId : null,
-      livenessChallenge: challengeResult.challenge.livenessChallenge,
-    });
-
-    // 8. Evaluate independent signals via Policy & Risk Layer
-    const policy = evaluateVerificationPolicy({
-      qrValid: true,
-      deviceSignatureValid: true,
-      mlResult,
-      hasClassroomReference,
-    });
-
-    if (policy.decision === 'retry_required') {
-      await recordFailedVerificationAttempt(session.id, req.user.id);
-      return res.status(422).json({
-        retryRequired: true,
-        message: policy.retryMessage,
-        riskFlags: policy.riskFlags,
-      });
-    }
-
-    // Store encrypted verification snapshot for ALL mobile submissions (present, flagged, rejected)
-    // so faculty can visually review every student in the session photo gallery.
-    const shouldStoreEvidence = Boolean(body.framesBase64[0]);
-    const evidenceExpiresAt = shouldStoreEvidence
-      ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
-      : null;
+    // Lite Photo-Review Flow: no ML biometric verification; marked Present by default
+    // and verification photo is encrypted at rest for 24 hours for faculty visual review.
+    const evidenceHours = env.EVIDENCE_RETENTION_HOURS || 24;
+    const evidenceExpiresAt = new Date(Date.now() + evidenceHours * 3600 * 1000);
 
     const [record] = await db
       .insert(attendanceRecords)
@@ -900,59 +744,51 @@ router.post('/attendance/submit', async (req, res, next) => {
         deviceId: device.id,
         challengeId: body.challengeId,
         challengeKeyEpoch: challengeResult.challenge.keyEpoch,
-        status: policy.status,
-        submissionMethod: 'mobile_biometric',
+        status: 'approved',
+        submissionMethod: 'mobile_photo',
         qrValid: true,
         deviceSignatureValid: true,
-        faceMatched: Boolean(mlResult.face?.matched),
-        faceConfidence: mlResult.face?.confidence ?? null,
-        environmentMatched: hasClassroomReference ? Boolean(mlResult.environment?.matched) : null,
-        environmentConfidence: hasClassroomReference
-          ? mlResult.environment?.confidence ?? null
-          : null,
-        livenessPassed: Boolean(mlResult.liveness?.passed),
-        livenessScore: mlResult.liveness?.score ?? null,
-        livenessChallengeType: challengeResult.challenge.livenessChallenge,
-        riskLevel: policy.riskLevel,
-        riskFlags: policy.riskFlags,
+        faceMatched: null,
+        faceConfidence: null,
+        environmentMatched: null,
+        environmentConfidence: null,
+        livenessPassed: null,
+        livenessScore: null,
+        livenessChallengeType: null,
+        riskLevel: 'low',
+        riskFlags: [],
         evidenceExpiresAt,
       })
       .returning();
 
-    if (shouldStoreEvidence && evidenceExpiresAt) {
-      const rawImage = body.framesBase64[0].includes(',')
-        ? body.framesBase64[0].split(',', 2)[1]
-        : body.framesBase64[0];
-      const encryptedImg = encryptAESGCM(rawImage, env.BIOMETRIC_ENCRYPTION_KEY);
+    const rawImage = body.framesBase64[0].includes(',')
+      ? body.framesBase64[0].split(',', 2)[1]
+      : body.framesBase64[0];
+    const encryptedImg = encryptAESGCM(rawImage, env.BIOMETRIC_ENCRYPTION_KEY);
 
-      await db.insert(attendanceEvidence).values({
-        recordId: record.id,
-        encryptedImage: encryptedImg.ciphertext,
-        iv: encryptedImg.iv,
-        authTag: encryptedImg.authTag,
-        mimeType: 'image/jpeg',
-        expiresAt: evidenceExpiresAt,
-      });
+    await db.insert(attendanceEvidence).values({
+      recordId: record.id,
+      encryptedImage: encryptedImg.ciphertext,
+      iv: encryptedImg.iv,
+      authTag: encryptedImg.authTag,
+      mimeType: 'image/jpeg',
+      expiresAt: evidenceExpiresAt,
+    });
 
-      await db
-        .update(attendanceRecords)
-        .set({ evidenceReferenceId: record.id })
-        .where(eq(attendanceRecords.id, record.id));
-    }
+    await db
+      .update(attendanceRecords)
+      .set({ evidenceReferenceId: record.id })
+      .where(eq(attendanceRecords.id, record.id));
 
     await logAudit({
       actorId: req.user.id,
       actorRole: 'student',
-      action: `ATTENDANCE_SUBMITTED_${policy.status.toUpperCase()}`,
+      action: 'ATTENDANCE_PHOTO_SUBMITTED_APPROVED',
       entityType: 'attendance_record',
       entityId: record.id,
       metadata: {
         sessionId: session.id,
-        riskLevel: policy.riskLevel,
-        riskFlags: policy.riskFlags,
-        faceConfidence: record.faceConfidence,
-        environmentConfidence: record.environmentConfidence,
-        livenessScore: record.livenessScore,
+        evidenceExpiresAt: evidenceExpiresAt.toISOString(),
       },
       req,
     });
@@ -963,15 +799,16 @@ router.post('/attendance/submit', async (req, res, next) => {
         status: record.status,
         riskLevel: record.riskLevel,
         riskFlags: record.riskFlags,
+        evidenceExpiresAt,
         signals: {
           qrValid: record.qrValid,
           deviceSignatureValid: record.deviceSignatureValid,
-          faceMatched: record.faceMatched,
-          faceConfidence: record.faceConfidence,
-          environmentMatched: record.environmentMatched,
-          environmentConfidence: record.environmentConfidence,
-          livenessPassed: record.livenessPassed,
-          livenessScore: record.livenessScore,
+          faceMatched: null,
+          faceConfidence: null,
+          environmentMatched: null,
+          environmentConfidence: null,
+          livenessPassed: null,
+          livenessScore: null,
         },
         submittedAt: record.submittedAt,
       },
