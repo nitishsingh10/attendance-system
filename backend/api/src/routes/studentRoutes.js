@@ -4,7 +4,7 @@
  * - Mobile-Only Write APIs: Device key registration, facial enrollment, and cryptographic + biometric attendance submission
  */
 import express from 'express';
-import { eq, and, desc, asc, inArray } from 'drizzle-orm';
+import { eq, and, desc, asc, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -86,6 +86,18 @@ router.get('/dashboard', async (req, res, next) => {
     }
 
     const allocationIds = allocations.map((a) => a.batchSubjectId);
+
+    // Auto-close any elapsed active sessions for this student's subjects
+    await db
+      .update(attendanceSessions)
+      .set({ status: 'ended', endedAt: attendanceSessions.expiresAt })
+      .where(
+        and(
+          inArray(attendanceSessions.batchSubjectId, allocationIds),
+          eq(attendanceSessions.status, 'active'),
+          lte(attendanceSessions.expiresAt, new Date())
+        )
+      );
 
     const sessionsList = await db
       .select({

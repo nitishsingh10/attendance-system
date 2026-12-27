@@ -118,6 +118,7 @@ export default function TeacherDashboardPage() {
   // Roster modal for alternative/manual fallback attendance
   const [rosterModalSessionId, setRosterModalSessionId] = useState<string | null>(null);
   const [roster, setRoster] = useState<RosterStudent[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -178,6 +179,20 @@ export default function TeacherDashboardPage() {
       loadReviewQueue(reviewFilter);
     }
   }, [user, tab, reviewFilter, loadReviewQueue]);
+
+  // Keep session statuses synchronized in real time when timers expire
+  useEffect(() => {
+    const hasActive = sessions.some((s) => s.status === 'active');
+    if (!hasActive) return;
+    const interval = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (sessions.some((s) => s.status === 'active' && new Date(s.expiresAt).getTime() <= current)) {
+        loadAll();
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [sessions, loadAll]);
 
   const startSession = async ({
     batchSubjectId,
@@ -309,11 +324,8 @@ export default function TeacherDashboardPage() {
 
   const markManualAttendance = async (studentId: string, status: 'approved' | 'rejected') => {
     if (!rosterModalSessionId) return;
-    const reason = window.prompt(
-      `Enter reason for manual ${status} marking:`,
-      'Verified physically in classroom (alternative check)'
-    );
-    if (!reason) return;
+    const reason =
+      status === 'approved' ? 'Marked present by faculty' : 'Marked absent by faculty';
     try {
       await apiFetch(`/api/v1/teacher/sessions/${rosterModalSessionId}/manual-attendance`, {
         method: 'POST',
@@ -481,48 +493,56 @@ export default function TeacherDashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {sessions.map((s) => (
-                      <tr key={s.id}>
-                        <td className="py-3 pr-4 font-medium text-slate-900">
-                          {s.subjectCode} — {s.subjectName}
-                        </td>
-                        <td className="py-3 pr-4 text-slate-600">{s.batchCode}</td>
-                        <td className="py-3 pr-4 text-slate-600">{s.classroomCode || '—'}</td>
-                        <td className="py-3 pr-4 text-slate-500">
-                          {new Date(s.startedAt).toLocaleString()}
-                        </td>
-                        <td className="py-3 pr-4">
-                          <span
-                            className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${
-                              s.status === 'active'
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : 'bg-slate-100 text-slate-600'
-                            }`}
-                          >
-                            {s.status}
-                          </span>
-                        </td>
-                        <td className="py-3 text-right space-x-2">
-                          {s.status === 'active' && (
+                    {sessions.map((s) => {
+                      const isLive =
+                        s.status === 'active' && new Date(s.expiresAt).getTime() > nowMs;
+                      return (
+                        <tr key={s.id}>
+                          <td className="py-3 pr-4 font-medium text-slate-900">
+                            {s.subjectCode} — {s.subjectName}
+                          </td>
+                          <td className="py-3 pr-4 text-slate-600">{s.batchCode}</td>
+                          <td className="py-3 pr-4 text-slate-600">{s.classroomCode || '—'}</td>
+                          <td className="py-3 pr-4 text-slate-500">
+                            {new Date(s.startedAt).toLocaleString()}
+                          </td>
+                          <td className="py-3 pr-4">
+                            <span
+                              className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${
+                                isLive
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {isLive ? 'active' : 'ended'}
+                            </span>
+                          </td>
+                          <td className="py-3 text-right space-x-2">
+                            {isLive ? (
+                              <button
+                                type="button"
+                                onClick={() => openExistingQr(s.sessionPublicCode)}
+                                className="rounded-lg bg-blue-700 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-800"
+                              >
+                                Show QR
+                              </button>
+                            ) : (
+                              <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-500">
+                                Attendance Ended
+                              </span>
+                            )}
                             <button
                               type="button"
-                              onClick={() => openExistingQr(s.sessionPublicCode)}
-                              className="rounded-lg bg-blue-700 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-800"
+                              onClick={() => openRosterModal(s.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                             >
-                              Show QR
+                              <Users className="h-3.5 w-3.5" />
+                              Roster / Manual
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openRosterModal(s.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                          >
-                            <Users className="h-3.5 w-3.5" />
-                            Roster / Manual
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -785,7 +805,11 @@ export default function TeacherDashboardPage() {
           session={projectorData.session}
           qrPayload={projectorData.qrPayload}
           onEndSession={endSession}
-          onClose={() => setProjectorData(null)}
+          onSessionEnded={loadAll}
+          onClose={() => {
+            setProjectorData(null);
+            loadAll();
+          }}
         />
       )}
 
@@ -806,31 +830,63 @@ export default function TeacherDashboardPage() {
               </button>
             </div>
             <div className="mt-4 divide-y divide-slate-100">
-              {roster.map((st) => (
-                <div key={st.studentId} className="flex items-center justify-between gap-3 py-3 text-sm">
-                  <div>
-                    <p className="font-medium text-slate-900">
-                      {st.fullName} ({st.rollNumber})
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {st.email}
-                      {st.alternativeVerificationMode ? ' • Opted for Alternative Check' : ''}
-                    </p>
+              {roster.map((st) => {
+                const rawStatus = st.attendance?.status;
+                const badgeLabel =
+                  rawStatus === 'approved'
+                    ? 'PRESENT'
+                    : rawStatus === 'rejected'
+                      ? 'ABSENT'
+                      : rawStatus
+                        ? rawStatus.toUpperCase()
+                        : 'UNMARKED';
+                const badgeClass =
+                  rawStatus === 'approved'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : rawStatus === 'rejected'
+                      ? 'bg-red-50 text-red-700'
+                      : rawStatus
+                        ? 'bg-amber-50 text-amber-700'
+                        : 'bg-slate-100 text-slate-600';
+
+                return (
+                  <div
+                    key={st.studentId}
+                    className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+                  >
+                    <div>
+                      <p className="font-medium text-slate-900">
+                        {st.fullName} ({st.rollNumber})
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {st.email}
+                        {st.alternativeVerificationMode ? ' • Alternative Mode' : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${badgeClass}`}
+                      >
+                        {badgeLabel}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => markManualAttendance(st.studentId, 'approved')}
+                        className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
+                      >
+                        Mark Present
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => markManualAttendance(st.studentId, 'rejected')}
+                        className="rounded bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700"
+                      >
+                        Mark Absent
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold uppercase text-slate-700">
-                      {st.attendance?.status || 'absent'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => markManualAttendance(st.studentId, 'approved')}
-                      className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                    >
-                      Mark Present
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>

@@ -5,8 +5,8 @@ import {
   ScrollView,
   RefreshControl,
   StyleSheet,
-  SafeAreaView,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors } from '@/theme/colors';
 import { mobileFetch } from '@/services/api';
 import { CourseBreakdownCard, MobileCourseItem } from '@/components/CourseBreakdownCard';

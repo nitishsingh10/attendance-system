@@ -8,7 +8,7 @@
  * - Manual / alternative attendance approval per Section 10
  */
 import express from 'express';
-import { eq, and, desc, asc, inArray } from 'drizzle-orm';
+import { eq, and, desc, asc, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -212,6 +212,18 @@ router.patch('/calendar/events/:id/link', async (req, res, next) => {
  */
 router.get('/sessions', async (req, res, next) => {
   try {
+    // Auto-close any active sessions whose timer has elapsed
+    await db
+      .update(attendanceSessions)
+      .set({ status: 'ended', endedAt: attendanceSessions.expiresAt })
+      .where(
+        and(
+          eq(attendanceSessions.teacherId, req.user.id),
+          eq(attendanceSessions.status, 'active'),
+          lte(attendanceSessions.expiresAt, new Date())
+        )
+      );
+
     const rows = await db
       .select({
         id: attendanceSessions.id,
