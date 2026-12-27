@@ -176,3 +176,33 @@ export async function verifyAppToken(token) {
   const { payload } = await jwtVerify(token, jwtKey);
   return payload;
 }
+
+/**
+ * Computes a lowercase hex SHA-256 digest of a UTF-8 string or Buffer.
+ * @param {string | Buffer} input
+ * @returns {string}
+ */
+export function computeSha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+/**
+ * Computes the SHA-256 fingerprint over the DER-encoded SPKI public key
+ * so mobile and server fingerprints match byte-for-byte.
+ * @param {string} publicKeyPem
+ * @returns {string}
+ */
+export function computeSpkiDerSha256Hex(publicKeyPem) {
+  const der = crypto.createPublicKey(publicKeyPem).export({ format: 'der', type: 'spki' });
+  return computeSha256Hex(der);
+}
+
+/**
+ * Computes a deterministic SHA-256 digest over an array of base64 frames
+ * so the device signature cryptographically binds the exact captured images.
+ * @param {string[]} framesBase64
+ * @returns {string}
+ */
+export function computeFramesHash(framesBase64) {
+  return computeSha256Hex(framesBase64.join('|'));
+}

@@ -1,5 +1,6 @@
 import React from 'react';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '@/theme/colors';
 
 export interface MobileCourseItem {
@@ -13,7 +14,13 @@ export interface MobileCourseItem {
   standing: string;
 }
 
-export function CourseBreakdownCard({ course }: { course: MobileCourseItem }) {
+export function CourseBreakdownCard({
+  course,
+  onPress,
+}: {
+  course: MobileCourseItem;
+  onPress?: (course: MobileCourseItem) => void;
+}) {
   const barColor =
     course.standing === 'Good'
       ? Colors.emeraldText
@@ -33,7 +40,12 @@ export function CourseBreakdownCard({ course }: { course: MobileCourseItem }) {
           : Colors.slateBadge;
 
   return (
-    <View style={styles.card}>
+    <TouchableOpacity
+      activeOpacity={0.85}
+      disabled={!onPress}
+      onPress={() => onPress?.(course)}
+      style={styles.card}
+    >
       <Text style={styles.subjectName}>{course.subjectName}</Text>
 
       <View style={styles.pillsRow}>
@@ -76,7 +88,14 @@ export function CourseBreakdownCard({ course }: { course: MobileCourseItem }) {
           <Text style={[styles.statLbl, { color: Colors.redText }]}>Missed</Text>
         </View>
       </View>
-    </View>
+
+      {onPress && (
+        <View style={styles.footerRow}>
+          <Text style={styles.footerText}>Tap to view session history</Text>
+          <Ionicons name="arrow-forward" size={14} color={Colors.textSecondary} />
+        </View>
+      )}
+    </TouchableOpacity>
   );
 }
 
@@ -115,4 +134,15 @@ const styles = StyleSheet.create({
   statBox: { flex: 1, borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
   statNum: { fontSize: 18, fontWeight: '700', fontVariant: ['tabular-nums'] },
   statLbl: { fontSize: 11, fontWeight: '500', marginTop: 2 },
+  footerRow: {
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: Colors.slateBadge,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  footerText: { fontSize: 12, fontWeight: '500', color: Colors.textSecondary },
 });

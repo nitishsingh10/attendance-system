@@ -27,8 +27,15 @@ import {
   verifyDeviceSignature,
   encryptAESGCM,
   decryptAESGCM,
+  computeSpkiDerSha256Hex,
+  computeFramesHash,
 } from '../services/cryptoService.js';
-import { consumeAndVerifyChallenge } from '../services/redisService.js';
+import {
+  consumeAndVerifyChallenge,
+  claimFreshFrameHash,
+  isSessionAttemptLocked,
+  recordFailedVerificationAttempt,
+} from '../services/redisService.js';
 import { enrollFaceEmbedding, runVerificationPipeline } from '../services/mlClientService.js';
 import { evaluateVerificationPolicy } from '../services/riskPolicyService.js';
 import { logAudit } from '../services/auditService.js';
@@ -378,8 +385,29 @@ router.post('/device/register', async (req, res, next) => {
         publicKey: z.string().min(32),
         keyAlgorithm: z.enum(['ed25519', 'ecdsa-p256']).default('ed25519'),
         attestationToken: z.string().optional().nullable(),
+        deviceIntegrity: z
+          .object({
+            isPhysicalDevice: z.boolean(),
+            isRooted: z.boolean(),
+            applicationId: z.string().optional().nullable(),
+            buildVersion: z.string().optional().nullable(),
+          })
+          .optional(),
       })
       .parse(req.body);
+
+    if (body.deviceIntegrity?.isRooted) {
+      return res.status(403).json({
+        error: 'Rooted or jailbroken devices cannot be registered.',
+        code: 'DEVICE_COMPROMISED',
+      });
+    }
+    if (body.deviceIntegrity && body.deviceIntegrity.isPhysicalDevice === false) {
+      return res.status(403).json({
+        error: 'Emulators and simulators cannot be registered.',
+        code: 'EMULATOR_BLOCKED',
+      });
+    }
 
     const existingActive = await db.query.devices.findFirst({
       where: and(eq(devices.studentId, req.user.id), eq(devices.status, 'active')),
@@ -394,6 +422,11 @@ router.post('/device/register', async (req, res, next) => {
     }
 
     const publicKeyPem = normalizePublicKeyToPem(body.publicKey, body.keyAlgorithm);
+    const attestationStatus = body.attestationToken
+      ? 'token_provided_pending_verify'
+      : body.deviceIntegrity
+        ? 'integrity_checked_ed25519'
+        : 'key_bound';
 
     const [created] = await db
       .insert(devices)
@@ -405,7 +438,7 @@ router.post('/device/register', async (req, res, next) => {
         osVersion: body.osVersion || null,
         publicKeyPem,
         keyAlgorithm: body.keyAlgorithm,
-        attestationStatus: body.attestationToken ? 'token_provided_pending_verify' : 'key_bound',
+        attestationStatus,
         status: 'active',
       })
       .returning();
@@ -416,7 +449,11 @@ router.post('/device/register', async (req, res, next) => {
       action: 'STUDENT_REGISTERED_DEVICE',
       entityType: 'device',
       entityId: created.id,
-      metadata: { platform: body.platform, keyAlgorithm: body.keyAlgorithm },
+      metadata: {
+        platform: body.platform,
+        keyAlgorithm: body.keyAlgorithm,
+        attestationStatus,
+      },
       req,
     });
 
@@ -426,6 +463,8 @@ router.post('/device/register', async (req, res, next) => {
         deviceName: created.deviceName,
         platform: created.platform,
         keyAlgorithm: created.keyAlgorithm,
+        publicKeyFingerprint: computeSpkiDerSha256Hex(publicKeyPem),
+        attestationStatus: created.attestationStatus,
         status: created.status,
         registeredAt: created.registeredAt,
       },
@@ -620,14 +659,43 @@ router.post('/attendance/submit', async (req, res, next) => {
       .object({
         sessionId: z.string().uuid(),
         deviceId: z.string().uuid(),
+        deviceFingerprint: z.string().min(4).max(200).optional(),
         challengeId: z.string().uuid(),
         nonce: z.string().min(10),
         serverSignature: z.string().min(32),
         deviceSignature: z.string().min(20),
         signedTimestamp: z.number().int(),
+        framesHash: z.string().length(64),
         framesBase64: z.array(z.string().min(100)).min(1).max(6),
+        deviceIntegrity: z
+          .object({
+            isPhysicalDevice: z.boolean(),
+            isRooted: z.boolean(),
+            applicationId: z.string().optional().nullable(),
+          })
+          .optional(),
       })
       .parse(req.body);
+
+    if (body.deviceIntegrity?.isRooted) {
+      return res.status(403).json({
+        error: 'Attendance submission blocked on rooted or jailbroken devices.',
+        code: 'DEVICE_COMPROMISED',
+      });
+    }
+    if (body.deviceIntegrity && body.deviceIntegrity.isPhysicalDevice === false) {
+      return res.status(403).json({
+        error: 'Attendance submission blocked on emulators.',
+        code: 'EMULATOR_BLOCKED',
+      });
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Math.abs(nowSec - body.signedTimestamp) > 45) {
+      return res.status(401).json({
+        error: 'Submission timestamp is stale or skewed. Scan the QR again.',
+      });
+    }
 
     // 1. Validate session is active
     const session = await db.query.attendanceSessions.findFirst({
@@ -635,6 +703,12 @@ router.post('/attendance/submit', async (req, res, next) => {
     });
     if (!session || session.status !== 'active' || new Date(session.expiresAt) <= new Date()) {
       return res.status(410).json({ error: 'Attendance session has expired or ended.' });
+    }
+
+    if (await isSessionAttemptLocked(session.id, req.user.id)) {
+      return res.status(429).json({
+        error: 'Maximum verification attempts exceeded for this session. Ask faculty for manual review.',
+      });
     }
 
     // 2. Prevent duplicate submissions before running ML
@@ -651,7 +725,36 @@ router.post('/attendance/submit', async (req, res, next) => {
       });
     }
 
-    // 3. Consume single-use cryptographic challenge from Redis
+    // 3. Verify cryptographic integrity of captured camera frames & reject replayed frame bytes
+    const computedFramesHash = computeFramesHash(body.framesBase64);
+    if (computedFramesHash !== body.framesHash.toLowerCase()) {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
+      await logAudit({
+        actorId: req.user.id,
+        actorRole: 'student',
+        action: 'ATTENDANCE_FRAME_HASH_MISMATCH',
+        entityType: 'attendance_session',
+        entityId: session.id,
+        req,
+      });
+      return res.status(401).json({ error: 'Captured frame integrity check failed.' });
+    }
+
+    const isFreshFrame = await claimFreshFrameHash(computedFramesHash, req.user.id);
+    if (!isFreshFrame) {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
+      await logAudit({
+        actorId: req.user.id,
+        actorRole: 'student',
+        action: 'ATTENDANCE_REPLAY_FRAME_DETECTED',
+        entityType: 'attendance_session',
+        entityId: session.id,
+        req,
+      });
+      return res.status(403).json({ error: 'Duplicate or replayed camera frames detected.' });
+    }
+
+    // 4. Consume single-use cryptographic challenge from Redis
     const challengeResult = await consumeAndVerifyChallenge({
       challengeId: body.challengeId,
       sessionId: session.id,
@@ -662,13 +765,14 @@ router.post('/attendance/submit', async (req, res, next) => {
     });
 
     if (!challengeResult.valid) {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
       return res.status(401).json({
         error: 'QR challenge verification failed.',
         reason: challengeResult.reason,
       });
     }
 
-    // 4. Verify registered active device & cryptographic signature
+    // 5. Verify registered active device, hardware fingerprint, & cryptographic Ed25519 signature
     const device = await db.query.devices.findFirst({
       where: and(
         eq(devices.id, body.deviceId),
@@ -679,8 +783,21 @@ router.post('/attendance/submit', async (req, res, next) => {
     if (!device) {
       return res.status(403).json({ error: 'Device not registered or revoked.' });
     }
+    if (body.deviceFingerprint && device.deviceFingerprint !== body.deviceFingerprint) {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
+      await logAudit({
+        actorId: req.user.id,
+        actorRole: 'student',
+        action: 'ATTENDANCE_DEVICE_FINGERPRINT_MISMATCH',
+        entityType: 'attendance_session',
+        entityId: session.id,
+        metadata: { deviceId: device.id },
+        req,
+      });
+      return res.status(403).json({ error: 'Device hardware mismatch detected.' });
+    }
 
-    const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}`;
+    const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}:${computedFramesHash}`;
     const deviceSignatureValid = verifyDeviceSignature({
       publicKeyPem: device.publicKeyPem,
       keyAlgorithm: device.keyAlgorithm,
@@ -689,6 +806,7 @@ router.post('/attendance/submit', async (req, res, next) => {
     });
 
     if (!deviceSignatureValid) {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
       await logAudit({
         actorId: req.user.id,
         actorRole: 'student',
@@ -748,6 +866,7 @@ router.post('/attendance/submit', async (req, res, next) => {
     });
 
     if (policy.decision === 'retry_required') {
+      await recordFailedVerificationAttempt(session.id, req.user.id);
       return res.status(422).json({
         retryRequired: true,
         message: policy.retryMessage,

@@ -9,31 +9,38 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { usePreventScreenCapture } from 'expo-screen-capture';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { Colors } from '@/theme/colors';
 import { mobileFetch } from '@/services/api';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 export default function EnrollFaceScreen() {
+  usePreventScreenCapture();
+
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
   const { refresh } = useMobileAuth();
   const router = useRouter();
   const [capturing, setCapturing] = useState(false);
+  const [stepProgress, setStepProgress] = useState(0);
 
   const captureAndEnroll = async () => {
     if (!cameraRef.current) return;
     setCapturing(true);
+    setStepProgress(0);
     try {
       const frames: string[] = [];
       for (let i = 0; i < 3; i += 1) {
+        setStepProgress(i + 1);
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
           quality: 0.65,
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        await new Promise((r) => setTimeout(r, 350));
+        await new Promise((r) => setTimeout(r, 400));
       }
 
       if (frames.length === 0) {
@@ -48,13 +55,14 @@ export default function EnrollFaceScreen() {
       await refresh();
       Alert.alert(
         'Enrollment Complete',
-        `Encrypted facial template saved (quality score ${(res.qualityScore * 100).toFixed(0)}%). Raw photos were discarded.`,
-        [{ text: 'OK', onPress: () => router.back() }]
+        `Encrypted facial template saved (quality ${(res.qualityScore * 100).toFixed(0)}%).`,
+        [{ text: 'Done', onPress: () => router.back() }]
       );
     } catch (err) {
       Alert.alert('Enrollment Failed', err instanceof Error ? err.message : 'Please try again.');
     } finally {
       setCapturing(false);
+      setStepProgress(0);
     }
   };
 
@@ -63,6 +71,7 @@ export default function EnrollFaceScreen() {
   if (!permission.granted) {
     return (
       <SafeAreaView style={styles.center}>
+        <Ionicons name="camera-outline" size={36} color={Colors.heroNavy} />
         <Text style={styles.title}>Camera Permission Required</Text>
         <Text style={styles.desc}>
           Allow camera access to capture your encrypted facial verification template.
@@ -75,17 +84,30 @@ export default function EnrollFaceScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       <View style={styles.header}>
-        <Text style={styles.title}>Facial Enrollment</Text>
+        <View style={styles.headerTop}>
+          <Text style={styles.title}>Facial Enrollment</Text>
+          <View style={styles.privacyBadge}>
+            <Ionicons name="lock-closed" size={12} color={Colors.emeraldText} />
+            <Text style={styles.privacyText}>Encrypted</Text>
+          </View>
+        </View>
         <Text style={styles.desc}>
-          Look directly at the front camera in clear lighting. Raw frames are deleted immediately
-          after generating your encrypted embedding.
+          Center your face inside the oval in clear lighting. Raw frames are discarded immediately.
         </Text>
       </View>
 
       <View style={styles.cameraWrap}>
         <CameraView ref={cameraRef} style={styles.camera} facing="front" />
+        <View style={styles.overlay} pointerEvents="none">
+          <View style={styles.ovalGuide} />
+          {capturing && (
+            <View style={styles.captureBadge}>
+              <Text style={styles.captureText}>Capturing frame {stepProgress} of 3...</Text>
+            </View>
+          )}
+        </View>
       </View>
 
       <View style={styles.footer}>
@@ -110,14 +132,66 @@ export default function EnrollFaceScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background, padding: 20 },
-  center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, backgroundColor: Colors.background },
-  header: { marginBottom: 16 },
+  center: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    backgroundColor: Colors.background,
+    gap: 10,
+  },
+  header: { marginBottom: 14 },
+  headerTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   title: { fontSize: 20, fontWeight: '700', color: Colors.textPrimary },
+  privacyBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: Colors.emeraldBg,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  privacyText: { fontSize: 11, fontWeight: '700', color: Colors.emeraldText },
   desc: { marginTop: 6, fontSize: 13, color: Colors.textSecondary, lineHeight: 19 },
-  cameraWrap: { flex: 1, borderRadius: 22, overflow: 'hidden', borderWidth: 2, borderColor: Colors.border },
+  cameraWrap: {
+    flex: 1,
+    borderRadius: 24,
+    overflow: 'hidden',
+    borderWidth: 2,
+    borderColor: Colors.border,
+  },
   camera: { flex: 1 },
-  footer: { marginTop: 18, gap: 10 },
-  btn: { backgroundColor: Colors.primaryBlue, borderRadius: 14, paddingVertical: 15, alignItems: 'center' },
+  overlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ovalGuide: {
+    width: 220,
+    height: 290,
+    borderRadius: 145,
+    borderWidth: 2.5,
+    borderColor: 'rgba(255,255,255,0.85)',
+    borderStyle: 'dashed',
+  },
+  captureBadge: {
+    position: 'absolute',
+    bottom: 20,
+    backgroundColor: Colors.heroNavy,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+  },
+  captureText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  footer: { marginTop: 16, gap: 8 },
+  btn: {
+    backgroundColor: Colors.primaryBlue,
+    borderRadius: 14,
+    paddingVertical: 15,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+  },
   btnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
   cancelBtn: { paddingVertical: 12, alignItems: 'center' },
   cancelText: { color: Colors.textSecondary, fontSize: 14, fontWeight: '600' },

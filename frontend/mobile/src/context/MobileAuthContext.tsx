@@ -1,6 +1,10 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { mobileFetch, getAuthToken, setAuthToken } from '@/services/api';
-import { getRegisteredDeviceId, saveRegisteredDeviceId } from '@/services/deviceCrypto';
+import {
+  getLocalPublicKeyFingerprint,
+  getRegisteredDeviceId,
+  saveRegisteredDeviceId,
+} from '@/services/deviceCrypto';
 
 export interface MobileUser {
   id: string;
@@ -24,6 +28,7 @@ export interface MobileActiveDevice {
   deviceName: string;
   platform: string;
   keyAlgorithm: string;
+  publicKeyFingerprint?: string;
   status: string;
 }
 
@@ -32,6 +37,7 @@ interface MobileAuthContextValue {
   profile: MobileStudentProfile | null;
   activeDevice: MobileActiveDevice | null;
   localDeviceId: string | null;
+  deviceBoundHere: boolean;
   loading: boolean;
   refresh: () => Promise<void>;
   signInWithGoogleIdToken: (idToken: string) => Promise<{ requiresRegistration: boolean }>;
@@ -46,18 +52,21 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   const [profile, setProfile] = useState<MobileStudentProfile | null>(null);
   const [activeDevice, setActiveDevice] = useState<MobileActiveDevice | null>(null);
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
+  const [deviceBoundHere, setDeviceBoundHere] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
     try {
       const token = await getAuthToken();
       const storedDevId = await getRegisteredDeviceId();
+      const localFp = await getLocalPublicKeyFingerprint();
       setLocalDeviceId(storedDevId);
 
       if (!token) {
         setUser(null);
         setProfile(null);
         setActiveDevice(null);
+        setDeviceBoundHere(false);
         return;
       }
 
@@ -70,15 +79,30 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
       setUser(res.user);
       setProfile(res.profile);
       setActiveDevice(res.activeDevice);
-      if (res.activeDevice && storedDevId !== res.activeDevice.id) {
-        await saveRegisteredDeviceId(res.activeDevice.id);
+
+      // Verify this physical phone actually holds the matching SecureStore Ed25519 private key
+      const matchesServerKey = Boolean(
+        res.activeDevice &&
+          localFp &&
+          res.activeDevice.publicKeyFingerprint &&
+          localFp === res.activeDevice.publicKeyFingerprint
+      );
+
+      if (matchesServerKey && res.activeDevice) {
+        if (storedDevId !== res.activeDevice.id) {
+          await saveRegisteredDeviceId(res.activeDevice.id);
+        }
         setLocalDeviceId(res.activeDevice.id);
+        setDeviceBoundHere(true);
+      } else {
+        setDeviceBoundHere(false);
       }
     } catch {
       await setAuthToken(null);
       setUser(null);
       setProfile(null);
       setActiveDevice(null);
+      setDeviceBoundHere(false);
     } finally {
       setLoading(false);
     }
@@ -117,6 +141,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
     setUser(null);
     setProfile(null);
     setActiveDevice(null);
+    setDeviceBoundHere(false);
   };
 
   return (
@@ -126,6 +151,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
         profile,
         activeDevice,
         localDeviceId,
+        deviceBoundHere,
         loading,
         refresh,
         signInWithGoogleIdToken,

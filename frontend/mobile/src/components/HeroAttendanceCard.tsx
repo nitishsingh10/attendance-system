@@ -37,6 +37,19 @@ export function HeroAttendanceCard({
         {attended} / {totalSessions} classes attended
       </Text>
 
+      <View style={styles.track}>
+        <View
+          style={[
+            styles.fill,
+            {
+              width: `${Math.min(100, Math.max(0, percentage))}%`,
+              backgroundColor:
+                percentage >= 75 ? '#10B981' : percentage >= 65 ? '#F59E0B' : '#EF4444',
+            },
+          ]}
+        />
+      </View>
+
       <TouchableOpacity style={styles.ctaBtn} activeOpacity={0.85} onPress={onPressCta}>
         <Ionicons name="qr-code-outline" size={18} color={Colors.heroNavy} />
         <Text style={styles.ctaText}>{ctaLabel}</Text>
@@ -66,13 +79,21 @@ const styles = StyleSheet.create({
   dot: { width: 7, height: 7, borderRadius: 4 },
   badgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700', letterSpacing: 0.4 },
   percent: {
-    marginTop: 14,
+    marginTop: 12,
     fontSize: 40,
     fontWeight: '800',
     color: '#FFFFFF',
     fontVariant: ['tabular-nums'],
   },
   sub: { marginTop: 4, fontSize: 12, color: '#CBD5E1' },
+  track: {
+    marginTop: 12,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: Colors.heroIndigo,
+    overflow: 'hidden',
+  },
+  fill: { height: '100%', borderRadius: 3 },
   ctaBtn: {
     marginTop: 18,
     backgroundColor: '#FFFFFF',

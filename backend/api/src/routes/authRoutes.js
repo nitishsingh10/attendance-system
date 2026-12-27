@@ -16,7 +16,7 @@ import {
   exchangeGoogleCode,
   storeEncryptedOAuthTokens,
 } from '../services/googleAuthService.js';
-import { issueAppToken } from '../services/cryptoService.js';
+import { issueAppToken, computeSpkiDerSha256Hex } from '../services/cryptoService.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { logAudit } from '../services/auditService.js';
 import { env, getAllowedGoogleClientIds } from '../config/env.js';
@@ -511,6 +511,7 @@ router.get('/me', authenticate, async (req, res, next) => {
             deviceName: activeDevice.deviceName,
             platform: activeDevice.platform,
             keyAlgorithm: activeDevice.keyAlgorithm,
+            publicKeyFingerprint: computeSpkiDerSha256Hex(activeDevice.publicKeyPem),
             status: activeDevice.status,
             registeredAt: activeDevice.registeredAt,
           }

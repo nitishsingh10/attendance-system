@@ -153,3 +153,42 @@ export async function consumeAndVerifyChallenge({
 
   return { valid: true, challenge: record };
 }
+
+/**
+ * Prevents replay of exact captured frame bytes across attempts, sessions, or accounts.
+ * @param {string} framesHash
+ * @param {string} studentId
+ * @returns {Promise<boolean>} true if fresh (not seen before), false if replayed
+ */
+export async function claimFreshFrameHash(framesHash, studentId) {
+  const res = await redis.set(
+    `attendance:framehash:${framesHash}`,
+    `${studentId}:${Date.now()}`,
+    'EX',
+    24 * 3600,
+    'NX'
+  );
+  return res === 'OK';
+}
+
+const MAX_FAILED_ATTEMPTS_PER_SESSION = 4;
+
+/**
+ * Checks if a student has exceeded failed verification attempts in a session.
+ */
+export async function isSessionAttemptLocked(sessionId, studentId) {
+  const count = Number((await redis.get(`attendance:fail:${sessionId}:${studentId}`)) || 0);
+  return count >= MAX_FAILED_ATTEMPTS_PER_SESSION;
+}
+
+/**
+ * Increments failed verification attempts for a (session, student) pair.
+ */
+export async function recordFailedVerificationAttempt(sessionId, studentId) {
+  const key = `attendance:fail:${sessionId}:${studentId}`;
+  const count = await redis.incr(key);
+  if (count === 1) {
+    await redis.expire(key, 3600);
+  }
+  return count;
+}

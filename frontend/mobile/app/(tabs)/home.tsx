@@ -33,7 +33,7 @@ interface DashboardSummary {
 }
 
 export default function MobileHomeScreen() {
-  const { user, profile, activeDevice, localDeviceId, refresh } = useMobileAuth();
+  const { user, profile, deviceBoundHere, refresh } = useMobileAuth();
   const router = useRouter();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -57,22 +57,21 @@ export default function MobileHomeScreen() {
     setRefreshing(false);
   };
 
-  const deviceReady = Boolean(activeDevice && localDeviceId === activeDevice.id);
   const faceReady = Boolean(profile?.faceEnrolled || profile?.alternativeVerificationMode);
-  const readyToMark = deviceReady && faceReady;
+  const readyToMark = deviceBoundHere && faceReady;
 
   const lowAttendanceCourses = (summary?.courses || []).filter(
     (c) => c.standing === 'Poor' || c.standing === 'Warning'
   );
 
-  const ctaLabel = !deviceReady
-    ? 'Register Device'
+  const ctaLabel = !deviceBoundHere
+    ? 'Register This Device'
     : !faceReady
-      ? 'Enroll Face'
+      ? 'Complete Face Setup'
       : 'Scan QR & Mark Attendance';
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top']}>
       <ScrollView
         contentContainerStyle={styles.scroll}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
@@ -91,7 +90,7 @@ export default function MobileHomeScreen() {
           readyToMark={readyToMark}
           ctaLabel={ctaLabel}
           onPressCta={() => {
-            if (!deviceReady) router.push('/(tabs)/profile');
+            if (!deviceBoundHere) router.push('/(tabs)/profile');
             else if (!faceReady) router.push('/enroll-face');
             else router.push('/mark-attendance');
           }}
@@ -114,10 +113,10 @@ export default function MobileHomeScreen() {
           />
           <StatTile
             label="Device Key"
-            value={deviceReady ? 'Active' : 'Unbound'}
+            value={deviceBoundHere ? 'Active' : 'Unbound'}
             hint="Ed25519"
             icon="key-outline"
-            accentColor={deviceReady ? Colors.primaryBlue : Colors.amberText}
+            accentColor={deviceBoundHere ? Colors.primaryBlue : Colors.amberText}
           />
           <StatTile
             label="Face ID"
@@ -134,16 +133,16 @@ export default function MobileHomeScreen() {
           />
         </View>
 
-        {(!deviceReady || !faceReady || lowAttendanceCourses.length > 0) && (
+        {(!deviceBoundHere || !faceReady || lowAttendanceCourses.length > 0) && (
           <>
-            <Text style={styles.sectionTitle}>Alerts</Text>
+            <Text style={styles.sectionTitle}>Action Required</Text>
             <View style={styles.alertsContainer}>
-              {!deviceReady && (
+              {!deviceBoundHere && (
                 <AlertBanner
                   icon="phone-portrait-outline"
                   iconColor={Colors.amberText}
-                  title="Device Key Required"
-                  subtitle="Bind this device in Profile to mark attendance."
+                  title="Device Binding Required"
+                  subtitle="Bind this physical phone in Profile before marking attendance."
                   onPress={() => router.push('/(tabs)/profile')}
                 />
               )}
@@ -152,7 +151,7 @@ export default function MobileHomeScreen() {
                   icon="scan-outline"
                   iconColor={Colors.primaryBlue}
                   title="Facial Enrollment Pending"
-                  subtitle="Complete enrollment before scanning classroom QR."
+                  subtitle="Capture your encrypted face template in 10 seconds."
                   onPress={() => router.push('/enroll-face')}
                 />
               )}

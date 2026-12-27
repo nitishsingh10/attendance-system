@@ -8,6 +8,8 @@ import {
   verifyChallengeSignature,
   normalizePublicKeyToPem,
   verifyDeviceSignature,
+  computeSpkiDerSha256Hex,
+  computeFramesHash,
 } from '../src/services/cryptoService.js';
 import { resolveRoleFromEmail } from '../src/services/googleAuthService.js';
 import { evaluateVerificationPolicy } from '../src/services/riskPolicyService.js';
@@ -51,6 +53,12 @@ test('Ed25519 device key normalization and signature verification', () => {
     }),
     false
   );
+
+  // Verify SPKI DER fingerprint and frame hash determinism
+  const fp = computeSpkiDerSha256Hex(normalized);
+  assert.equal(fp.length, 64);
+  assert.equal(computeFramesHash(['frame1', 'frame2']), computeFramesHash(['frame1', 'frame2']));
+  assert.notEqual(computeFramesHash(['frame1', 'frame2']), computeFramesHash(['frame1', 'tampered']));
 });
 
 test('HMAC challenge signing detects tampering', () => {

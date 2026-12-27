@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -6,13 +6,20 @@ import {
   StyleSheet,
   ActivityIndicator,
   Alert,
+  AppState,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions, BarcodeScanningResult } from 'expo-camera';
+import { usePreventScreenCapture } from 'expo-screen-capture';
+import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { Colors } from '@/theme/colors';
 import { mobileFetch } from '@/services/api';
-import { signAttendanceChallenge } from '@/services/deviceCrypto';
+import {
+  computeFramesHash,
+  getDeviceHardwareBinding,
+  signAttendanceChallenge,
+} from '@/services/deviceCrypto';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 interface ChallengePayload {
@@ -39,6 +46,8 @@ interface SubmissionResult {
     riskLevel: string;
     riskFlags: string[];
     signals: {
+      qrValid: boolean;
+      deviceSignatureValid: boolean;
       faceConfidence: number | null;
       environmentConfidence: number | null;
       livenessScore: number | null;
@@ -47,23 +56,43 @@ interface SubmissionResult {
 }
 
 const CHALLENGE_LABELS: Record<string, string> = {
-  blink: 'Blink naturally while keeping your classroom behind you',
+  blink: 'Blink naturally twice while keeping the classroom behind you',
   turn_left: 'Turn your head slightly left, then back to center',
   turn_right: 'Turn your head slightly right, then back to center',
   smile: 'Smile briefly while keeping the classroom visible behind you',
 };
 
 export default function MarkAttendanceScreen() {
+  usePreventScreenCapture();
+
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
-  const { localDeviceId } = useMobileAuth();
+  const { localDeviceId, deviceBoundHere } = useMobileAuth();
   const router = useRouter();
 
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
   const [scanLock, setScanLock] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
   const [challengeData, setChallengeData] = useState<ChallengePayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [capturePhase, setCapturePhase] = useState<string>('');
   const [result, setResult] = useState<SubmissionResult['record'] | null>(null);
+
+  // Anti-tamper guard: invalidate active challenge if student backgrounds/leaves app mid-flow
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active' && step === 'capture_biometric') {
+        setChallengeData(null);
+        setScanLock(false);
+        setStep('scan_qr');
+        Alert.alert(
+          'Session Interrupted',
+          'Leaving the app cancels the active challenge. Scan the classroom QR again.'
+        );
+      }
+    });
+    return () => sub.remove();
+  }, [step]);
 
   const handleBarcodeScanned = async (scan: BarcodeScanningResult) => {
     if (scanLock || step !== 'scan_qr') return;
@@ -72,20 +101,33 @@ export default function MarkAttendanceScreen() {
     if (!match) return;
 
     const sessionPublicCode = match[1];
-    if (!localDeviceId) {
-      Alert.alert('Device Not Registered', 'Register your device in Profile first.');
+    if (!localDeviceId || !deviceBoundHere) {
+      Alert.alert('Device Not Bound', 'Bind this device in Profile before marking attendance.');
       return;
     }
 
     setScanLock(true);
     try {
+      const hardware = await getDeviceHardwareBinding();
+      if (hardware.deviceIntegrity.isRooted) {
+        throw new Error('Rooted or jailbroken devices are blocked from marking attendance.');
+      }
+      if (!hardware.deviceIntegrity.isPhysicalDevice) {
+        throw new Error('Emulators are blocked from marking attendance.');
+      }
+
       const payload = await mobileFetch<ChallengePayload>(
         `/api/v1/sessions/${encodeURIComponent(sessionPublicCode)}/challenge`,
         {
           method: 'POST',
-          body: JSON.stringify({ deviceId: localDeviceId }),
+          body: JSON.stringify({
+            deviceId: localDeviceId,
+            deviceFingerprint: hardware.deviceFingerprint,
+            deviceIntegrity: hardware.deviceIntegrity,
+          }),
         }
       );
+      setTorchOn(false);
       setChallengeData(payload);
       setStep('capture_biometric');
     } catch (err) {
@@ -99,21 +141,41 @@ export default function MarkAttendanceScreen() {
     if (!cameraRef.current || !challengeData || !localDeviceId) return;
     setSubmitting(true);
     try {
-      // Capture 3 frames spaced 450ms apart for active/temporal liveness + classroom background
+      const hardware = await getDeviceHardwareBinding();
+      if (hardware.deviceIntegrity.isRooted || !hardware.deviceIntegrity.isPhysicalDevice) {
+        throw new Error('Device integrity check failed.');
+      }
+
+      // Timed 3-frame capture so active liveness motion spans the prompt window
       const frames: string[] = [];
       for (let i = 0; i < 3; i += 1) {
+        setCapturePhase(
+          i === 0
+            ? 'Capturing baseline (1/3)...'
+            : i === 1
+              ? 'Perform challenge now (2/3)...'
+              : 'Completing capture (3/3)...'
+        );
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
           quality: 0.65,
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        await new Promise((r) => setTimeout(r, 450));
+        if (i < 2) {
+          await new Promise((r) => setTimeout(r, 650));
+        }
       }
 
+      if (frames.length === 0) {
+        throw new Error('Camera failed to capture frames.');
+      }
+
+      setCapturePhase('Signing frames & verifying...');
       const { challenge } = challengeData;
       const signedTimestamp = Math.floor(Date.now() / 1000);
-      const messageToSign = `${challenge.challengeId}:${challenge.nonce}:${challenge.sessionId}:${signedTimestamp}`;
+      const framesHash = computeFramesHash(frames);
+      const messageToSign = `${challenge.challengeId}:${challenge.nonce}:${challenge.sessionId}:${signedTimestamp}:${framesHash}`;
       const deviceSignature = await signAttendanceChallenge(messageToSign);
 
       const res = await mobileFetch<SubmissionResult>('/api/v1/student/attendance/submit', {
@@ -121,12 +183,15 @@ export default function MarkAttendanceScreen() {
         body: JSON.stringify({
           sessionId: challenge.sessionId,
           deviceId: localDeviceId,
+          deviceFingerprint: hardware.deviceFingerprint,
           challengeId: challenge.challengeId,
           nonce: challenge.nonce,
           serverSignature: challenge.serverSignature,
           deviceSignature,
           signedTimestamp,
+          framesHash,
           framesBase64: frames,
+          deviceIntegrity: hardware.deviceIntegrity,
         }),
       });
 
@@ -140,10 +205,12 @@ export default function MarkAttendanceScreen() {
       );
       if (!e.retryRequired) {
         setScanLock(false);
+        setChallengeData(null);
         setStep('scan_qr');
       }
     } finally {
       setSubmitting(false);
+      setCapturePhase('');
     }
   };
 
@@ -152,6 +219,7 @@ export default function MarkAttendanceScreen() {
   if (!permission.granted) {
     return (
       <SafeAreaView style={styles.center}>
+        <Ionicons name="camera-outline" size={36} color={Colors.heroNavy} />
         <Text style={styles.title}>Camera Access Required</Text>
         <Text style={styles.desc}>
           Camera access is required to scan the classroom QR and verify your live presence.
@@ -164,24 +232,44 @@ export default function MarkAttendanceScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
       {step === 'scan_qr' && (
         <>
           <View style={styles.header}>
-            <Text style={styles.title}>Step 1: Scan Classroom QR</Text>
-            <Text style={styles.desc}>
-              Point your camera at the projected QR code to fetch a short-lived cryptographic
-              challenge.
-            </Text>
+            <View style={styles.headerRow}>
+              <Text style={styles.title}>Scan Classroom QR</Text>
+              <TouchableOpacity
+                style={styles.torchBtn}
+                onPress={() => setTorchOn((prev) => !prev)}
+              >
+                <Ionicons
+                  name={torchOn ? 'flash' : 'flash-outline'}
+                  size={18}
+                  color={Colors.textPrimary}
+                />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.desc}>Align the projected QR code inside the frame below.</Text>
           </View>
+
           <View style={styles.cameraWrap}>
             <CameraView
               style={styles.camera}
               facing="back"
+              enableTorch={torchOn}
               barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
               onBarcodeScanned={handleBarcodeScanned}
             />
+            <View style={styles.viewfinderOverlay} pointerEvents="none">
+              <View style={styles.qrFrame}>
+                <View style={[styles.corner, styles.tl]} />
+                <View style={[styles.corner, styles.tr]} />
+                <View style={[styles.corner, styles.bl]} />
+                <View style={[styles.corner, styles.br]} />
+              </View>
+            </View>
           </View>
+
           <TouchableOpacity style={styles.cancelBtn} onPress={() => router.back()}>
             <Text style={styles.cancelText}>Cancel</Text>
           </TouchableOpacity>
@@ -191,12 +279,16 @@ export default function MarkAttendanceScreen() {
       {step === 'capture_biometric' && challengeData && (
         <>
           <View style={styles.header}>
-            <Text style={styles.title}>
-              {challengeData.session.subjectCode} • {challengeData.session.batchCode}
-            </Text>
+            <View style={styles.classRow}>
+              <Text style={styles.classBadge}>{challengeData.session.subjectCode}</Text>
+              <Text style={styles.classBadge}>{challengeData.session.batchCode}</Text>
+              {challengeData.session.classroomCode && (
+                <Text style={styles.classBadge}>Room {challengeData.session.classroomCode}</Text>
+              )}
+            </View>
             <View style={styles.promptBanner}>
+              <Ionicons name="sparkles" size={16} color="#93C5FD" />
               <Text style={styles.promptText}>
-                Liveness Challenge:{' '}
                 {CHALLENGE_LABELS[challengeData.challenge.livenessChallenge] ||
                   challengeData.challenge.livenessChallenge}
               </Text>
@@ -205,11 +297,19 @@ export default function MarkAttendanceScreen() {
 
           <View style={styles.cameraWrap}>
             <CameraView ref={cameraRef} style={styles.camera} facing="front" />
+            <View style={styles.viewfinderOverlay} pointerEvents="none">
+              <View style={styles.ovalGuide} />
+              {submitting && capturePhase.length > 0 && (
+                <View style={styles.phasePill}>
+                  <Text style={styles.phaseText}>{capturePhase}</Text>
+                </View>
+              )}
+            </View>
           </View>
 
           <View style={styles.footer}>
             <TouchableOpacity
-              style={[styles.btn, submitting && { opacity: 0.6 }]}
+              style={[styles.btn, submitting && { opacity: 0.65 }]}
               disabled={submitting}
               onPress={captureAndSubmit}
             >
@@ -225,34 +325,69 @@ export default function MarkAttendanceScreen() {
 
       {step === 'result' && result && (
         <View style={styles.resultBox}>
-          <Text style={styles.title}>
-            Attendance {result.status.toUpperCase()}
-          </Text>
-          <Text style={styles.desc}>Risk Level: {result.riskLevel.toUpperCase()}</Text>
-
-          <View style={styles.metricsCard}>
-            <Text style={styles.metricLine}>
-              Face Confidence:{' '}
-              {result.signals.faceConfidence !== null
-                ? `${(result.signals.faceConfidence * 100).toFixed(1)}%`
-                : 'N/A'}
-            </Text>
-            <Text style={styles.metricLine}>
-              Classroom Environment:{' '}
-              {result.signals.environmentConfidence !== null
-                ? `${(result.signals.environmentConfidence * 100).toFixed(1)}%`
-                : 'No classroom ref'}
-            </Text>
-            <Text style={styles.metricLine}>
-              Liveness Score:{' '}
-              {result.signals.livenessScore !== null
-                ? `${(result.signals.livenessScore * 100).toFixed(1)}%`
-                : 'N/A'}
+          <View style={styles.resultHeader}>
+            <Ionicons
+              name={
+                result.status === 'approved'
+                  ? 'checkmark-circle'
+                  : result.status === 'flagged'
+                    ? 'alert-circle'
+                    : 'close-circle'
+              }
+              size={48}
+              color={
+                result.status === 'approved'
+                  ? Colors.emeraldText
+                  : result.status === 'flagged'
+                    ? Colors.amberText
+                    : Colors.redText
+              }
+            />
+            <Text style={styles.resultTitle}>Attendance {result.status.toUpperCase()}</Text>
+            <Text style={styles.desc}>
+              {result.status === 'approved'
+                ? 'All cryptographic, biometric, and room checks passed.'
+                : result.status === 'flagged'
+                  ? 'Submitted for Faculty Review with verification signals attached.'
+                  : 'Verification checks did not pass.'}
             </Text>
           </View>
 
+          <View style={styles.metricsCard}>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>QR &amp; Device Integrity</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.qrValid && result.signals.deviceSignatureValid ? 'Verified' : 'Failed'}
+              </Text>
+            </View>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>Facial Match</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.faceConfidence !== null
+                  ? `${(result.signals.faceConfidence * 100).toFixed(1)}%`
+                  : 'N/A'}
+              </Text>
+            </View>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>Classroom Context</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.environmentConfidence !== null
+                  ? `${(result.signals.environmentConfidence * 100).toFixed(1)}%`
+                  : 'No Ref'}
+              </Text>
+            </View>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>Liveness Score</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.livenessScore !== null
+                  ? `${(result.signals.livenessScore * 100).toFixed(1)}%`
+                  : 'N/A'}
+              </Text>
+            </View>
+          </View>
+
           <TouchableOpacity style={styles.btn} onPress={() => router.replace('/(tabs)/home')}>
-            <Text style={styles.btnText}>Done</Text>
+            <Text style={styles.btnText}>Back to Home</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -262,34 +397,109 @@ export default function MarkAttendanceScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: Colors.background, padding: 20 },
-  center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24, backgroundColor: Colors.background },
+  center: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    backgroundColor: Colors.background,
+    gap: 10,
+  },
   header: { marginBottom: 14 },
+  headerRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  torchBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   title: { fontSize: 20, fontWeight: '700', color: Colors.textPrimary },
   desc: { marginTop: 6, fontSize: 13, color: Colors.textSecondary, lineHeight: 19 },
+  classRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  classBadge: {
+    backgroundColor: Colors.slateBadge,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    fontSize: 11,
+    fontWeight: '700',
+    color: Colors.textPrimary,
+  },
   promptBanner: {
     marginTop: 10,
     backgroundColor: Colors.heroNavy,
-    borderRadius: 12,
-    padding: 12,
+    borderRadius: 14,
+    padding: 13,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
-  promptText: { color: '#FFFFFF', fontSize: 13, fontWeight: '600' },
-  cameraWrap: { flex: 1, borderRadius: 22, overflow: 'hidden', borderWidth: 2, borderColor: Colors.border },
+  promptText: { flex: 1, color: '#FFFFFF', fontSize: 13, fontWeight: '600', lineHeight: 18 },
+  cameraWrap: {
+    flex: 1,
+    borderRadius: 24,
+    overflow: 'hidden',
+    borderWidth: 2,
+    borderColor: Colors.border,
+  },
   camera: { flex: 1 },
+  viewfinderOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  qrFrame: { width: 220, height: 220, position: 'relative' },
+  corner: { position: 'absolute', width: 32, height: 32, borderColor: '#FFFFFF' },
+  tl: { top: 0, left: 0, borderTopWidth: 4, borderLeftWidth: 4, borderTopLeftRadius: 12 },
+  tr: { top: 0, right: 0, borderTopWidth: 4, borderRightWidth: 4, borderTopRightRadius: 12 },
+  bl: { bottom: 0, left: 0, borderBottomWidth: 4, borderLeftWidth: 4, borderBottomLeftRadius: 12 },
+  br: { bottom: 0, right: 0, borderBottomWidth: 4, borderRightWidth: 4, borderBottomRightRadius: 12 },
+  ovalGuide: {
+    width: 210,
+    height: 280,
+    borderRadius: 140,
+    borderWidth: 2.5,
+    borderColor: 'rgba(255,255,255,0.85)',
+    borderStyle: 'dashed',
+  },
+  phasePill: {
+    position: 'absolute',
+    bottom: 20,
+    backgroundColor: Colors.heroNavy,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+  },
+  phaseText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
   footer: { marginTop: 16 },
-  btn: { backgroundColor: Colors.primaryBlue, borderRadius: 14, paddingVertical: 15, alignItems: 'center', marginTop: 10 },
+  btn: {
+    backgroundColor: Colors.primaryBlue,
+    borderRadius: 14,
+    paddingVertical: 15,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    marginTop: 10,
+  },
   btnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
   cancelBtn: { paddingVertical: 14, alignItems: 'center' },
   cancelText: { color: Colors.textSecondary, fontSize: 14, fontWeight: '600' },
   resultBox: { flex: 1, justifyContent: 'center' },
+  resultHeader: { alignItems: 'center', marginBottom: 20 },
+  resultTitle: { marginTop: 12, fontSize: 22, fontWeight: '800', color: Colors.textPrimary },
   metricsCard: {
-    marginTop: 16,
-    marginBottom: 18,
     backgroundColor: Colors.surface,
     borderWidth: 1,
     borderColor: Colors.border,
     borderRadius: 16,
     padding: 16,
-    gap: 8,
+    gap: 12,
+    marginBottom: 16,
   },
-  metricLine: { fontSize: 14, fontWeight: '600', color: Colors.textPrimary },
+  signalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  signalLabel: { fontSize: 13, color: Colors.textSecondary, fontWeight: '500' },
+  signalValue: { fontSize: 13, color: Colors.textPrimary, fontWeight: '700' },
 });

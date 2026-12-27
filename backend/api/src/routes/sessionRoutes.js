@@ -26,7 +26,11 @@ import {
 } from '../db/schema.js';
 import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
 import { verifyAppToken } from '../services/cryptoService.js';
-import { getOrRotateSessionKey, issueAttendanceChallenge } from '../services/redisService.js';
+import {
+  getOrRotateSessionKey,
+  issueAttendanceChallenge,
+  isSessionAttemptLocked,
+} from '../services/redisService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 
@@ -346,13 +350,46 @@ router.post(
         });
       }
 
-      const body = z.object({ deviceId: z.string().uuid() }).parse(req.body);
+      const body = z
+        .object({
+          deviceId: z.string().uuid(),
+          deviceFingerprint: z.string().min(4).max(200).optional(),
+          deviceIntegrity: z
+            .object({
+              isPhysicalDevice: z.boolean(),
+              isRooted: z.boolean(),
+              applicationId: z.string().optional().nullable(),
+            })
+            .optional(),
+        })
+        .parse(req.body);
       const code = req.params.code.trim();
+
+      if (body.deviceIntegrity?.isRooted) {
+        return res.status(403).json({
+          error: 'Attendance cannot be marked on a rooted or jailbroken device.',
+          code: 'DEVICE_COMPROMISED',
+        });
+      }
+      if (body.deviceIntegrity && body.deviceIntegrity.isPhysicalDevice === false) {
+        return res.status(403).json({
+          error: 'Emulators and simulators are blocked from marking attendance.',
+          code: 'EMULATOR_BLOCKED',
+        });
+      }
 
       const session = await loadAndRefreshSession(eq(attendanceSessions.sessionPublicCode, code));
       if (!session) return res.status(404).json({ error: 'Attendance session not found.' });
       if (session.status !== 'active') {
         return res.status(410).json({ error: 'This attendance session has already ended.' });
+      }
+
+      if (await isSessionAttemptLocked(session.id, req.user.id)) {
+        return res.status(429).json({
+          error:
+            'Too many failed verification attempts for this session. Contact faculty for manual review.',
+          code: 'ATTEMPT_LIMIT_EXCEEDED',
+        });
       }
 
       const studentRow = await db.query.students.findFirst({
@@ -382,6 +419,12 @@ router.post(
         return res.status(403).json({
           error: 'This device is not your registered active device.',
           code: 'DEVICE_NOT_AUTHORIZED',
+        });
+      }
+      if (body.deviceFingerprint && device.deviceFingerprint !== body.deviceFingerprint) {
+        return res.status(403).json({
+          error: 'Device hardware mismatch detected. Request an admin device reset.',
+          code: 'DEVICE_FINGERPRINT_MISMATCH',
         });
       }
 
