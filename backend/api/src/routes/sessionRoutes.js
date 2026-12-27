@@ -26,6 +26,7 @@ import {
 } from '../db/schema.js';
 import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
 import { verifyAppToken } from '../services/cryptoService.js';
+import { getSystemSettings } from '../services/systemSettingsService.js';
 import {
   getOrRotateSessionKey,
   issueAttendanceChallenge,
@@ -440,7 +441,12 @@ router.post(
         });
       }
 
-      if (!studentRow.faceEnrolled && !studentRow.alternativeVerificationMode) {
+      const settings = await getSystemSettings();
+      if (
+        settings.mlVerificationEnabled &&
+        !studentRow.faceEnrolled &&
+        !studentRow.alternativeVerificationMode
+      ) {
         return res.status(400).json({
           error: 'Complete facial enrollment in the mobile app before marking attendance.',
           code: 'FACE_NOT_ENROLLED',

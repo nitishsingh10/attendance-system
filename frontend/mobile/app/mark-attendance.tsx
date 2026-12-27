@@ -67,7 +67,7 @@ export default function MarkAttendanceScreen() {
 
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
-  const { localDeviceId, deviceBoundHere } = useMobileAuth();
+  const { localDeviceId, deviceBoundHere, mlSettings } = useMobileAuth();
   const router = useRouter();
 
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
@@ -157,16 +157,17 @@ export default function MarkAttendanceScreen() {
         throw new Error('Device integrity check failed.');
       }
 
-      // Silently sample a short burst of live frames for temporal liveness & face verification
+      // Sample burst frames in ML mode, or 1 sharp proof photo in manual photo review mode
       const frames: string[] = [];
-      for (let i = 0; i < 3; i += 1) {
+      const frameCount = mlSettings.mlVerificationEnabled ? 3 : 1;
+      for (let i = 0; i < frameCount; i += 1) {
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
           quality: 0.65,
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        if (i < 2) {
+        if (i < frameCount - 1) {
           await new Promise((r) => setTimeout(r, 450));
         }
       }
@@ -296,8 +297,10 @@ export default function MarkAttendanceScreen() {
             <View style={styles.promptBanner}>
               <Ionicons name="sparkles" size={16} color="#93C5FD" />
               <Text style={styles.promptText}>
-                {CHALLENGE_LABELS[challengeData.challenge.livenessChallenge] ||
-                  challengeData.challenge.livenessChallenge}
+                {mlSettings.mlVerificationEnabled
+                  ? CHALLENGE_LABELS[challengeData.challenge.livenessChallenge] ||
+                    challengeData.challenge.livenessChallenge
+                  : 'Take a clear live photo in the classroom for faculty gallery review'}
               </Text>
             </View>
           </View>
@@ -308,7 +311,9 @@ export default function MarkAttendanceScreen() {
               <View style={styles.ovalGuide} />
               {submitting && (
                 <View style={styles.phasePill}>
-                  <Text style={styles.phaseText}>Verifying live...</Text>
+                  <Text style={styles.phaseText}>
+                    {mlSettings.mlVerificationEnabled ? 'Verifying live...' : 'Saving photo...'}
+                  </Text>
                 </View>
               )}
             </View>
@@ -323,7 +328,11 @@ export default function MarkAttendanceScreen() {
               {submitting ? (
                 <ActivityIndicator color="#FFFFFF" />
               ) : (
-                <Text style={styles.btnText}>Verify &amp; Mark Attendance</Text>
+                <Text style={styles.btnText}>
+                  {mlSettings.mlVerificationEnabled
+                    ? 'Verify & Mark Attendance'
+                    : 'Capture Photo & Mark Present'}
+                </Text>
               )}
             </TouchableOpacity>
           </View>
@@ -353,7 +362,9 @@ export default function MarkAttendanceScreen() {
             <Text style={styles.resultTitle}>Attendance {result.status.toUpperCase()}</Text>
             <Text style={styles.desc}>
               {result.status === 'approved'
-                ? 'All cryptographic, biometric, and room checks passed.'
+                ? result.signals.faceConfidence === null
+                  ? 'Live QR, device signature, and classroom photo proof recorded.'
+                  : 'All cryptographic, biometric, and room checks passed.'
                 : result.status === 'flagged'
                   ? 'Submitted for Faculty Review with verification signals attached.'
                   : 'Verification checks did not pass.'}

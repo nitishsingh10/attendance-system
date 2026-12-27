@@ -37,7 +37,16 @@ export function evaluateVerificationPolicy({
   deviceSignatureValid,
   mlResult,
   hasClassroomReference,
+  thresholds = THRESHOLDS,
 }) {
+  const t = {
+    FACE_STRONG_MATCH: thresholds.faceStrongThreshold ?? thresholds.FACE_STRONG_MATCH ?? THRESHOLDS.FACE_STRONG_MATCH,
+    FACE_BORDERLINE_MIN: thresholds.faceBorderlineThreshold ?? thresholds.FACE_BORDERLINE_MIN ?? THRESHOLDS.FACE_BORDERLINE_MIN,
+    FACE_HARD_MISMATCH: thresholds.faceHardMismatchThreshold ?? thresholds.FACE_HARD_MISMATCH ?? THRESHOLDS.FACE_HARD_MISMATCH,
+    ENV_CONTEXT_MATCH: thresholds.envContextThreshold ?? thresholds.ENV_CONTEXT_MATCH ?? THRESHOLDS.ENV_CONTEXT_MATCH,
+    LIVENESS_STRONG_PASS: thresholds.livenessPassThreshold ?? thresholds.LIVENESS_STRONG_PASS ?? THRESHOLDS.LIVENESS_STRONG_PASS,
+    LIVENESS_HARD_SPOOF: thresholds.LIVENESS_HARD_SPOOF ?? THRESHOLDS.LIVENESS_HARD_SPOOF,
+  };
   const riskFlags = [];
 
   if (!qrValid) {
@@ -74,7 +83,7 @@ export function evaluateVerificationPolicy({
   }
 
   // Hard liveness spoof rejection
-  if (liveness.score !== undefined && liveness.score < THRESHOLDS.LIVENESS_HARD_SPOOF) {
+  if (liveness.score !== undefined && liveness.score < t.LIVENESS_HARD_SPOOF) {
     riskFlags.push('liveness_presentation_attack_suspected');
     return {
       decision: 'rejected',
@@ -86,7 +95,7 @@ export function evaluateVerificationPolicy({
 
   // Evaluate Facial Identity
   const faceScore = Number(face.confidence ?? 0);
-  if (faceScore < THRESHOLDS.FACE_HARD_MISMATCH) {
+  if (faceScore < t.FACE_HARD_MISMATCH) {
     riskFlags.push('different_person_or_severe_mismatch');
     return {
       decision: 'rejected',
@@ -96,8 +105,8 @@ export function evaluateVerificationPolicy({
     };
   }
 
-  const faceStrong = faceScore >= THRESHOLDS.FACE_STRONG_MATCH;
-  const faceBorderline = faceScore >= THRESHOLDS.FACE_BORDERLINE_MIN && !faceStrong;
+  const faceStrong = faceScore >= t.FACE_STRONG_MATCH;
+  const faceBorderline = faceScore >= t.FACE_BORDERLINE_MIN && !faceStrong;
 
   if (!faceStrong && !faceBorderline) {
     riskFlags.push('low_facial_similarity');
@@ -107,7 +116,7 @@ export function evaluateVerificationPolicy({
 
   // Evaluate Liveness
   const livenessScore = Number(liveness.score ?? 0);
-  const livenessStrong = Boolean(liveness.passed) && livenessScore >= THRESHOLDS.LIVENESS_STRONG_PASS;
+  const livenessStrong = Boolean(liveness.passed) && livenessScore >= t.LIVENESS_STRONG_PASS;
   if (!livenessStrong) {
     riskFlags.push('inconclusive_liveness_check');
     if (Array.isArray(liveness.flags)) {
@@ -119,7 +128,7 @@ export function evaluateVerificationPolicy({
   const envScore = Number(environment.confidence ?? 0);
   let envPassed = true;
   if (hasClassroomReference) {
-    envPassed = envScore >= THRESHOLDS.ENV_CONTEXT_MATCH;
+    envPassed = envScore >= t.ENV_CONTEXT_MATCH;
     if (!envPassed) {
       riskFlags.push('classroom_environment_mismatch');
     }

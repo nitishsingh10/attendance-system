@@ -39,6 +39,7 @@ import {
 } from '../services/redisService.js';
 import { enrollFaceEmbedding, runVerificationPipeline } from '../services/mlClientService.js';
 import { evaluateVerificationPolicy } from '../services/riskPolicyService.js';
+import { getSystemSettings } from '../services/systemSettingsService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 
@@ -558,6 +559,10 @@ router.post('/biometrics/enroll', async (req, res, next) => {
           encryptedEmbedding: encrypted.ciphertext,
           iv: encrypted.iv,
           authTag: encrypted.authTag,
+          encryptedBaselineEmbedding: encrypted.ciphertext,
+          baselineIv: encrypted.iv,
+          baselineAuthTag: encrypted.authTag,
+          samplesCount: 1,
           keyVersion: 'v1',
           modelName: mlRes.model_name,
           embeddingDim: mlRes.embedding_dim,
@@ -571,6 +576,10 @@ router.post('/biometrics/enroll', async (req, res, next) => {
             encryptedEmbedding: encrypted.ciphertext,
             iv: encrypted.iv,
             authTag: encrypted.authTag,
+            encryptedBaselineEmbedding: encrypted.ciphertext,
+            baselineIv: encrypted.iv,
+            baselineAuthTag: encrypted.authTag,
+            samplesCount: 1,
             modelName: mlRes.model_name,
             embeddingDim: mlRes.embedding_dim,
             qualityScore: mlRes.quality_score,
@@ -821,7 +830,99 @@ router.post('/attendance/submit', async (req, res, next) => {
       return res.status(401).json({ error: 'Cryptographic device signature verification failed.' });
     }
 
-    // 5. Fetch & decrypt enrolled biometric embedding (optional if manual photo verification requested)
+    // 5. Check global runtime ML settings controlled by Admin
+    const settings = await getSystemSettings();
+
+    if (!settings.mlVerificationEnabled) {
+      // Testing / Manual Photo Gallery Mode:
+      // Skip Python ML verification, mark attendance Present ('approved') by default,
+      // and retain encrypted live verification photo so faculty can review & mark Absent if needed.
+      const shouldStoreEvidence = Boolean(body.framesBase64[0]);
+      const evidenceExpiresAt = shouldStoreEvidence
+        ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
+        : null;
+
+      const [record] = await db
+        .insert(attendanceRecords)
+        .values({
+          sessionId: session.id,
+          studentId: req.user.id,
+          deviceId: device.id,
+          challengeId: body.challengeId,
+          challengeKeyEpoch: challengeResult.challenge.keyEpoch,
+          status: 'approved',
+          submissionMethod: 'mobile_photo_review',
+          qrValid: true,
+          deviceSignatureValid: true,
+          faceMatched: null,
+          faceConfidence: null,
+          environmentMatched: null,
+          environmentConfidence: null,
+          livenessPassed: null,
+          livenessScore: null,
+          livenessChallengeType: challengeResult.challenge.livenessChallenge,
+          riskLevel: 'low',
+          riskFlags: ['ml_verification_disabled_by_admin'],
+          evidenceExpiresAt,
+        })
+        .returning();
+
+      if (shouldStoreEvidence && evidenceExpiresAt) {
+        const rawImage = body.framesBase64[0].includes(',')
+          ? body.framesBase64[0].split(',', 2)[1]
+          : body.framesBase64[0];
+        const encryptedImg = encryptAESGCM(rawImage, env.BIOMETRIC_ENCRYPTION_KEY);
+
+        await db.insert(attendanceEvidence).values({
+          recordId: record.id,
+          encryptedImage: encryptedImg.ciphertext,
+          iv: encryptedImg.iv,
+          authTag: encryptedImg.authTag,
+          mimeType: 'image/jpeg',
+          expiresAt: evidenceExpiresAt,
+        });
+
+        await db
+          .update(attendanceRecords)
+          .set({ evidenceReferenceId: record.id })
+          .where(eq(attendanceRecords.id, record.id));
+      }
+
+      await logAudit({
+        actorId: req.user.id,
+        actorRole: 'student',
+        action: 'ATTENDANCE_SUBMITTED_MANUAL_PHOTO_REVIEW',
+        entityType: 'attendance_record',
+        entityId: record.id,
+        metadata: {
+          sessionId: session.id,
+          mlVerificationEnabled: false,
+        },
+        req,
+      });
+
+      return res.status(201).json({
+        record: {
+          id: record.id,
+          status: record.status,
+          riskLevel: record.riskLevel,
+          riskFlags: record.riskFlags,
+          signals: {
+            qrValid: record.qrValid,
+            deviceSignatureValid: record.deviceSignatureValid,
+            faceMatched: record.faceMatched,
+            faceConfidence: record.faceConfidence,
+            environmentMatched: record.environmentMatched,
+            environmentConfidence: record.environmentConfidence,
+            livenessPassed: record.livenessPassed,
+            livenessScore: record.livenessScore,
+          },
+          submittedAt: record.submittedAt,
+        },
+      });
+    }
+
+    // 6. Fetch & decrypt enrolled biometric embedding (ML Verification Enabled)
     const biometric = await db.query.biometricTemplates.findFirst({
       where: eq(biometricTemplates.studentId, req.user.id),
     });
@@ -840,7 +941,7 @@ router.post('/attendance/submit', async (req, res, next) => {
       });
     }
 
-    // 6. Check if classroom reference dataset exists
+    // 7. Check if classroom reference dataset exists
     let hasClassroomReference = false;
     if (session.classroomId) {
       const classroom = await db.query.classrooms.findFirst({
@@ -860,7 +961,7 @@ router.post('/attendance/submit', async (req, res, next) => {
       )
     );
 
-    // 7. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
+    // 8. Run isolated Python FastAPI ML pipeline (Face + Liveness + Separate Classroom Environment)
     const mlResult = await runVerificationPipeline({
       framesBase64: body.framesBase64,
       referenceEmbedding,
@@ -868,12 +969,13 @@ router.post('/attendance/submit', async (req, res, next) => {
       livenessChallenge: challengeResult.challenge.livenessChallenge,
     });
 
-    // 8. Evaluate independent signals via Policy & Risk Layer
+    // 9. Evaluate independent signals via Policy & Risk Layer with live calibrated thresholds
     const policy = evaluateVerificationPolicy({
       qrValid: true,
       deviceSignatureValid: true,
       mlResult,
       hasClassroomReference,
+      thresholds: settings,
     });
 
     if (policy.decision === 'retry_required') {

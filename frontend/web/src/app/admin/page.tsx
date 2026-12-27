@@ -4,9 +4,12 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   BookOpen,
+  Brain,
   Building2,
   ClipboardList,
   LayoutDashboard,
+  RotateCcw,
+  Sliders,
   Smartphone,
   Trash2,
   Upload,
@@ -84,12 +87,51 @@ interface AuditLogRow {
   createdAt: string;
 }
 
+interface MlSettings {
+  mlVerificationEnabled: boolean;
+  mlSelfTrainingEnabled: boolean;
+  faceStrongThreshold: number;
+  faceBorderlineThreshold: number;
+  faceHardMismatchThreshold: number;
+  envContextThreshold: number;
+  livenessPassThreshold: number;
+  lastCalibratedAt: string | null;
+  updatedAt: string;
+}
+
+interface MlFeedbackStats {
+  totalEvents: number;
+  approvedByFaculty: number;
+  rejectedByFaculty: number;
+  falseAccepts: number;
+  recoveredBorderlines: number;
+  templatesAdapted: number;
+  classroomRefsAdded: number;
+  avgReward: number;
+  enrolledTemplates: number;
+}
+
+interface MlFeedbackEventRow {
+  id: string;
+  studentName: string | null;
+  studentEmail: string | null;
+  initialStatus: string;
+  facultyDecision: string;
+  reward: number;
+  faceConfidence: number | null;
+  environmentConfidence: number | null;
+  livenessScore: number | null;
+  templateUpdated: boolean;
+  classroomUpdated: boolean;
+  createdAt: string;
+}
+
 export default function AdminDashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
 
   const [tab, setTab] = useState<
-    'overview' | 'teachers' | 'curriculum' | 'classrooms' | 'devices' | 'audit'
+    'overview' | 'teachers' | 'curriculum' | 'classrooms' | 'ml_training' | 'devices' | 'audit'
   >('overview');
 
   const [counts, setCounts] = useState<Record<string, number>>({});
@@ -100,6 +142,10 @@ export default function AdminDashboardPage() {
   const [classrooms, setClassrooms] = useState<ClassroomRow[]>([]);
   const [deviceRequests, setDeviceRequests] = useState<DeviceRequestRow[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+  const [mlSettings, setMlSettings] = useState<MlSettings | null>(null);
+  const [mlStats, setMlStats] = useState<MlFeedbackStats | null>(null);
+  const [mlEvents, setMlEvents] = useState<MlFeedbackEventRow[]>([]);
+  const [mlBusy, setMlBusy] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -135,7 +181,7 @@ export default function AdminDashboardPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const [ov, tRes, bRes, sRes, bsRes, cRes, dRes, aRes] = await Promise.all([
+      const [ov, tRes, bRes, sRes, bsRes, cRes, dRes, aRes, mlRes] = await Promise.all([
         apiFetch<{ counts: Record<string, number> }>('/api/v1/admin/overview'),
         apiFetch<{ teachers: TeacherRow[] }>('/api/v1/admin/teachers'),
         apiFetch<{ batches: BatchRow[] }>('/api/v1/admin/batches'),
@@ -144,6 +190,11 @@ export default function AdminDashboardPage() {
         apiFetch<{ classrooms: ClassroomRow[] }>('/api/v1/admin/classrooms'),
         apiFetch<{ requests: DeviceRequestRow[] }>('/api/v1/admin/device-requests'),
         apiFetch<{ logs: AuditLogRow[] }>('/api/v1/admin/audit-logs?limit=50'),
+        apiFetch<{
+          settings: MlSettings;
+          stats: MlFeedbackStats;
+          recentEvents: MlFeedbackEventRow[];
+        }>('/api/v1/admin/ml-settings'),
       ]);
       setCounts(ov.counts);
       setTeachers(tRes.teachers);
@@ -153,6 +204,9 @@ export default function AdminDashboardPage() {
       setClassrooms(cRes.classrooms);
       setDeviceRequests(dRes.requests);
       setAuditLogs(aRes.logs);
+      setMlSettings(mlRes.settings);
+      setMlStats(mlRes.stats);
+      setMlEvents(mlRes.recentEvents);
 
       if (bRes.batches[0] && !mapBatchId) setMapBatchId(bRes.batches[0].id);
       if (sRes.subjects[0] && !mapSubjectId) setMapSubjectId(sRes.subjects[0].id);
@@ -362,11 +416,83 @@ export default function AdminDashboardPage() {
     }
   };
 
+  const toggleMlSetting = async (key: 'mlVerificationEnabled' | 'mlSelfTrainingEnabled') => {
+    if (!mlSettings) return;
+    setError(null);
+    setNotice(null);
+    setMlBusy(true);
+    try {
+      const nextVal = !mlSettings[key];
+      const res = await apiFetch<{ settings: MlSettings }>('/api/v1/admin/ml-settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ [key]: nextVal }),
+      });
+      setMlSettings(res.settings);
+      if (key === 'mlVerificationEnabled') {
+        setNotice(
+          res.settings.mlVerificationEnabled
+            ? 'Live ML Verification enabled. Students now require facial biometric verification.'
+            : 'ML Verification disabled. Running in Manual Photo Gallery review mode.'
+        );
+      } else {
+        setNotice(
+          res.settings.mlSelfTrainingEnabled
+            ? 'RL Self-Training enabled. Faculty review decisions will adapt templates & thresholds.'
+            : 'RL Self-Training paused. Faculty decisions will not modify ML models.'
+        );
+      }
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update ML settings');
+    } finally {
+      setMlBusy(false);
+    }
+  };
+
+  const runCalibrationNow = async () => {
+    setError(null);
+    setNotice(null);
+    setMlBusy(true);
+    try {
+      const res = await apiFetch<{
+        calibrated: boolean;
+        reason?: string;
+        eventsProcessed?: number;
+      }>('/api/v1/admin/ml-settings/calibrate', { method: 'POST' });
+      setNotice(
+        res.calibrated
+          ? `Calibrated ML thresholds from ${res.eventsProcessed || 0} faculty RL feedback events.`
+          : 'No faculty RL feedback events available yet for calibration.'
+      );
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Calibration failed');
+    } finally {
+      setMlBusy(false);
+    }
+  };
+
+  const resetMlThresholds = async () => {
+    setError(null);
+    setNotice(null);
+    setMlBusy(true);
+    try {
+      await apiFetch('/api/v1/admin/ml-settings/reset-thresholds', { method: 'POST' });
+      setNotice('ML policy thresholds restored to baseline defaults.');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset thresholds');
+    } finally {
+      setMlBusy(false);
+    }
+  };
+
   const navItems = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'teachers', label: 'Teachers (@pw.live)', icon: UserPlus },
     { id: 'curriculum', label: 'Batches & Subjects', icon: BookOpen },
     { id: 'classrooms', label: 'Classrooms & ML Refs', icon: Building2 },
+    { id: 'ml_training', label: 'ML & RL Training', icon: Brain },
     { id: 'devices', label: 'Device Resets', icon: Smartphone },
     { id: 'audit', label: 'Audit Logs', icon: ClipboardList },
   ] as const;
@@ -420,6 +546,14 @@ export default function AdminDashboardPage() {
             { label: 'Active QR Sessions', value: counts.activeSessions ?? 0 },
             { label: 'Pending Device Resets', value: counts.pendingDeviceResets ?? 0 },
             { label: 'Flagged Attendance', value: counts.flaggedAttendance ?? 0 },
+            {
+              label: 'ML Verification Mode',
+              value: mlSettings?.mlVerificationEnabled ? 'LIVE ML' : 'PHOTO REVIEW',
+            },
+            {
+              label: 'RL Self-Training',
+              value: mlSettings?.mlSelfTrainingEnabled ? 'ACTIVE' : 'PAUSED',
+            },
           ].map((stat) => (
             <div key={stat.label} className="rounded-xl border border-slate-200 bg-white p-5">
               <p className="text-xs font-medium text-slate-500">{stat.label}</p>
@@ -837,7 +971,254 @@ export default function AdminDashboardPage() {
         </div>
       )}
 
-      {/* TAB 5: Device Reset Requests */}
+      {/* TAB 5: ML & RL Self-Training Controls */}
+      {tab === 'ml_training' && (
+        <div className="space-y-6">
+          {/* Runtime Mode Switches */}
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-200 bg-white p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <span
+                    className={`inline-block rounded px-2 py-0.5 text-[11px] font-bold uppercase ${
+                      mlSettings?.mlVerificationEnabled
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-amber-50 text-amber-700'
+                    }`}
+                  >
+                    {mlSettings?.mlVerificationEnabled ? 'Active' : 'Testing Mode (Off)'}
+                  </span>
+                  <h2 className="mt-2 text-base font-bold text-slate-900">
+                    ML Facial &amp; Classroom Verification
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    When disabled, students mark attendance with 1s rotating QR + live photo
+                    submission without face enrollment. Faculty review all photos in the gallery.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={mlBusy || !mlSettings}
+                  onClick={() => toggleMlSetting('mlVerificationEnabled')}
+                  aria-label="Toggle ML Verification"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                    mlSettings?.mlVerificationEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                  } disabled:opacity-50`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      mlSettings?.mlVerificationEnabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <span
+                    className={`inline-block rounded px-2 py-0.5 text-[11px] font-bold uppercase ${
+                      mlSettings?.mlSelfTrainingEnabled
+                        ? 'bg-blue-50 text-blue-700'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {mlSettings?.mlSelfTrainingEnabled ? 'Learning Active' : 'Paused'}
+                  </span>
+                  <h2 className="mt-2 text-base font-bold text-slate-900">
+                    Human-in-the-Loop RL Self-Training
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Uses faculty Present / Absent gallery reviews as RL rewards to adapt student
+                    face embeddings (beard/hair drift), expand classroom scene refs, and calibrate
+                    thresholds.
+                  </p>
+                  {!mlSettings?.mlVerificationEnabled && (
+                    <p className="mt-2 text-[11px] font-semibold text-amber-700">
+                      Turn on ML Verification first to enable RL training.
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={mlBusy || !mlSettings || !mlSettings.mlVerificationEnabled}
+                  onClick={() => toggleMlSetting('mlSelfTrainingEnabled')}
+                  aria-label="Toggle RL Self-Training"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                    mlSettings?.mlSelfTrainingEnabled ? 'bg-blue-600' : 'bg-slate-300'
+                  } disabled:opacity-40`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      mlSettings?.mlSelfTrainingEnabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* RL Metrics & Live Calibrated Thresholds */}
+          <div className="grid gap-6 lg:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-2">
+              <h3 className="text-sm font-bold text-slate-900">RL Feedback &amp; Adaptation Metrics</h3>
+              <div className="mt-4 grid gap-3 sm:grid-cols-4">
+                {[
+                  { label: 'Total Reviews', value: mlStats?.totalEvents ?? 0 },
+                  { label: 'Templates Adapted', value: mlStats?.templatesAdapted ?? 0 },
+                  { label: 'Classroom Refs Added', value: mlStats?.classroomRefsAdded ?? 0 },
+                  { label: 'Enrolled Face Templates', value: mlStats?.enrolledTemplates ?? 0 },
+                  { label: 'Faculty Approved', value: mlStats?.approvedByFaculty ?? 0 },
+                  { label: 'Faculty Rejected', value: mlStats?.rejectedByFaculty ?? 0 },
+                  { label: 'False Accepts Caught', value: mlStats?.falseAccepts ?? 0 },
+                  {
+                    label: 'Mean RL Reward',
+                    value: Number(mlStats?.avgReward ?? 0).toFixed(2),
+                  },
+                ].map((m) => (
+                  <div
+                    key={m.label}
+                    className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-3"
+                  >
+                    <p className="text-[11px] font-medium text-slate-500">{m.label}</p>
+                    <p className="mt-1 text-lg font-bold tabular-nums text-slate-900">{m.value}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white p-6">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">Calibrated Thresholds</h3>
+                <Sliders className="h-4 w-4 text-slate-400" />
+              </div>
+              <div className="mt-4 space-y-2.5 text-xs">
+                <div className="flex justify-between border-b border-slate-100 pb-1.5">
+                  <span className="text-slate-600">Face Strong Match</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {mlSettings?.faceStrongThreshold.toFixed(3) ?? '0.440'}
+                  </span>
+                </div>
+                <div className="flex justify-between border-b border-slate-100 pb-1.5">
+                  <span className="text-slate-600">Face Borderline</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {mlSettings?.faceBorderlineThreshold.toFixed(3) ?? '0.340'}
+                  </span>
+                </div>
+                <div className="flex justify-between border-b border-slate-100 pb-1.5">
+                  <span className="text-slate-600">Hard Mismatch Cutoff</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {mlSettings?.faceHardMismatchThreshold.toFixed(3) ?? '0.200'}
+                  </span>
+                </div>
+                <div className="flex justify-between border-b border-slate-100 pb-1.5">
+                  <span className="text-slate-600">Classroom Scene Match</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {mlSettings?.envContextThreshold.toFixed(3) ?? '0.520'}
+                  </span>
+                </div>
+                <div className="flex justify-between pb-1">
+                  <span className="text-slate-600">Liveness Pass</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {mlSettings?.livenessPassThreshold.toFixed(3) ?? '0.600'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={mlBusy}
+                  onClick={runCalibrationNow}
+                  className="flex-1 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  Calibrate Now
+                </button>
+                <button
+                  type="button"
+                  disabled={mlBusy}
+                  onClick={resetMlThresholds}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Reset
+                </button>
+              </div>
+              {mlSettings?.lastCalibratedAt && (
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Last calibrated: {new Date(mlSettings.lastCalibratedAt).toLocaleString()}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Recent RL Feedback Events */}
+          <div className="rounded-xl border border-slate-200 bg-white p-6">
+            <h3 className="text-sm font-bold text-slate-900">Recent Faculty RL Feedback Events</h3>
+            {mlEvents.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500">
+                No RL feedback events recorded yet. Events appear when RL Self-Training is enabled
+                and faculty review student photos.
+              </p>
+            ) : (
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 uppercase text-slate-500">
+                      <th className="py-2 pr-4">Time</th>
+                      <th className="py-2 pr-4">Student</th>
+                      <th className="py-2 pr-4">ML Status</th>
+                      <th className="py-2 pr-4">Faculty Decision</th>
+                      <th className="py-2 pr-4">Reward</th>
+                      <th className="py-2 pr-4">Face Score</th>
+                      <th className="py-2">Model Updates</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {mlEvents.map((ev) => (
+                      <tr key={ev.id}>
+                        <td className="py-2 pr-4 text-slate-500">
+                          {new Date(ev.createdAt).toLocaleString()}
+                        </td>
+                        <td className="py-2 pr-4 font-medium text-slate-900">
+                          {ev.studentName || ev.studentEmail || 'Student'}
+                        </td>
+                        <td className="py-2 pr-4 uppercase text-slate-600">{ev.initialStatus}</td>
+                        <td className="py-2 pr-4 font-semibold uppercase text-slate-900">
+                          {ev.facultyDecision === 'approved' ? 'Present' : 'Absent'}
+                        </td>
+                        <td
+                          className={`py-2 pr-4 font-mono font-bold ${
+                            ev.reward >= 0 ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {ev.reward >= 0 ? `+${ev.reward.toFixed(1)}` : ev.reward.toFixed(1)}
+                        </td>
+                        <td className="py-2 pr-4 font-mono text-slate-700">
+                          {ev.faceConfidence !== null
+                            ? `${Math.round(ev.faceConfidence * 100)}%`
+                            : '—'}
+                        </td>
+                        <td className="py-2 text-slate-600">
+                          {[
+                            ev.templateUpdated ? 'Face EMA' : null,
+                            ev.classroomUpdated ? 'Classroom Ref' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(', ') || 'Reward Logged'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 6: Device Reset Requests */}
       {tab === 'devices' && (
         <div className="rounded-xl border border-slate-200 bg-white p-6">
           <h2 className="text-base font-bold text-slate-900">Device Replacement Requests</h2>

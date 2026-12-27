@@ -26,9 +26,17 @@ import {
   auditLogs,
   attendanceSessions,
   attendanceRecords,
+  biometricTemplates,
+  mlFeedbackEvents,
 } from '../db/schema.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { logAudit } from '../services/auditService.js';
+import {
+  DEFAULT_SYSTEM_SETTINGS,
+  getSystemSettings,
+  updateSystemSettings,
+} from '../services/systemSettingsService.js';
+import { calibrateThresholdsFromFeedback } from '../services/mlFeedbackService.js';
 import { env } from '../config/env.js';
 import {
   enrollClassroomReference,
@@ -776,6 +784,157 @@ router.get('/audit-logs', async (req, res, next) => {
       .limit(limit);
 
     res.json({ logs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- ML Verification & RL Self-Training Runtime Controls ---
+
+router.get('/ml-settings', async (_req, res, next) => {
+  try {
+    const settings = await getSystemSettings();
+
+    const [feedbackSummary] = await db
+      .select({
+        totalEvents: sql`count(*)::int`,
+        approvedByFaculty: sql`count(*) filter (where ${mlFeedbackEvents.facultyDecision} = 'approved')::int`,
+        rejectedByFaculty: sql`count(*) filter (where ${mlFeedbackEvents.facultyDecision} = 'rejected')::int`,
+        falseAccepts: sql`count(*) filter (where ${mlFeedbackEvents.initialStatus} = 'approved' and ${mlFeedbackEvents.facultyDecision} = 'rejected')::int`,
+        recoveredBorderlines: sql`count(*) filter (where ${mlFeedbackEvents.initialStatus} in ('flagged', 'pending', 'rejected') and ${mlFeedbackEvents.facultyDecision} = 'approved')::int`,
+        templatesAdapted: sql`count(*) filter (where ${mlFeedbackEvents.templateUpdated} = true)::int`,
+        classroomRefsAdded: sql`count(*) filter (where ${mlFeedbackEvents.classroomUpdated} = true)::int`,
+        avgReward: sql`coalesce(avg(${mlFeedbackEvents.reward}), 0)::float`,
+      })
+      .from(mlFeedbackEvents);
+
+    const [biometricCount] = await db
+      .select({
+        enrolledTemplates: sql`count(*)::int`,
+      })
+      .from(biometricTemplates);
+
+    const recentEvents = await db
+      .select({
+        id: mlFeedbackEvents.id,
+        studentId: mlFeedbackEvents.studentId,
+        studentName: users.fullName,
+        studentEmail: users.email,
+        initialStatus: mlFeedbackEvents.initialStatus,
+        facultyDecision: mlFeedbackEvents.facultyDecision,
+        reward: mlFeedbackEvents.reward,
+        faceConfidence: mlFeedbackEvents.faceConfidence,
+        environmentConfidence: mlFeedbackEvents.environmentConfidence,
+        livenessScore: mlFeedbackEvents.livenessScore,
+        templateUpdated: mlFeedbackEvents.templateUpdated,
+        classroomUpdated: mlFeedbackEvents.classroomUpdated,
+        createdAt: mlFeedbackEvents.createdAt,
+      })
+      .from(mlFeedbackEvents)
+      .leftJoin(users, eq(mlFeedbackEvents.studentId, users.id))
+      .orderBy(desc(mlFeedbackEvents.createdAt))
+      .limit(15);
+
+    res.json({
+      settings,
+      stats: {
+        ...(feedbackSummary || {
+          totalEvents: 0,
+          approvedByFaculty: 0,
+          rejectedByFaculty: 0,
+          falseAccepts: 0,
+          recoveredBorderlines: 0,
+          templatesAdapted: 0,
+          classroomRefsAdded: 0,
+          avgReward: 0,
+        }),
+        enrolledTemplates: biometricCount?.enrolledTemplates || 0,
+      },
+      recentEvents,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/ml-settings', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        mlVerificationEnabled: z.boolean().optional(),
+        mlSelfTrainingEnabled: z.boolean().optional(),
+        faceStrongThreshold: z.number().min(0.25).max(0.75).optional(),
+        faceBorderlineThreshold: z.number().min(0.15).max(0.65).optional(),
+        faceHardMismatchThreshold: z.number().min(0.05).max(0.45).optional(),
+        envContextThreshold: z.number().min(0.25).max(0.85).optional(),
+        livenessPassThreshold: z.number().min(0.3).max(0.9).optional(),
+      })
+      .parse(req.body);
+
+    const updated = await updateSystemSettings(body, req.user.id);
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_UPDATED_ML_SETTINGS',
+      entityType: 'system_settings',
+      entityId: 'global',
+      metadata: {
+        mlVerificationEnabled: updated.mlVerificationEnabled,
+        mlSelfTrainingEnabled: updated.mlSelfTrainingEnabled,
+      },
+      req,
+    });
+
+    res.json({ settings: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/ml-settings/calibrate', async (req, res, next) => {
+  try {
+    const result = await calibrateThresholdsFromFeedback();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_CALIBRATED_ML_THRESHOLDS',
+      entityType: 'system_settings',
+      entityId: 'global',
+      metadata: { calibrated: result.calibrated, eventsProcessed: result.eventsProcessed || 0 },
+      req,
+    });
+
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/ml-settings/reset-thresholds', async (req, res, next) => {
+  try {
+    const updated = await updateSystemSettings(
+      {
+        faceStrongThreshold: DEFAULT_SYSTEM_SETTINGS.faceStrongThreshold,
+        faceBorderlineThreshold: DEFAULT_SYSTEM_SETTINGS.faceBorderlineThreshold,
+        faceHardMismatchThreshold: DEFAULT_SYSTEM_SETTINGS.faceHardMismatchThreshold,
+        envContextThreshold: DEFAULT_SYSTEM_SETTINGS.envContextThreshold,
+        livenessPassThreshold: DEFAULT_SYSTEM_SETTINGS.livenessPassThreshold,
+      },
+      req.user.id
+    );
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_RESET_ML_THRESHOLDS',
+      entityType: 'system_settings',
+      entityId: 'global',
+      req,
+    });
+
+    res.json({ settings: updated });
   } catch (err) {
     next(err);
   }

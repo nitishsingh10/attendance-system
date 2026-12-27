@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, Clock, XCircle } from 'lucide-react';
 import { API_BASE_URL, getStoredToken } from '@/lib/api';
 
 export interface ActiveSessionMeta {
@@ -30,12 +30,14 @@ export function LiveQrProjector({
   qrPayload,
   onEndSession,
   onSessionEnded,
+  onReviewPhotos,
   onClose,
 }: {
   session: ActiveSessionMeta;
   qrPayload: string;
   onEndSession: (sessionId: string) => Promise<void>;
   onSessionEnded?: () => void;
+  onReviewPhotos?: (session: ActiveSessionMeta) => void;
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -169,6 +171,16 @@ export function LiveQrProjector({
             >
               <XCircle className="h-4 w-4" />
               End Session
+            </button>
+          )}
+          {isEnded && onReviewPhotos && (
+            <button
+              type="button"
+              onClick={() => onReviewPhotos(session)}
+              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700"
+            >
+              <Camera className="h-4 w-4" />
+              Review Student Photos
             </button>
           )}
           <button

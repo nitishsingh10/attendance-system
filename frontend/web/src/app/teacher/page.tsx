@@ -285,10 +285,18 @@ export default function TeacherDashboardPage() {
   };
 
   const endSession = async (sessionId: string) => {
+    const activeMeta = projectorData?.session;
     try {
       await apiFetch(`/api/v1/sessions/${sessionId}/end`, { method: 'POST' });
       setProjectorData(null);
       await loadAll();
+      if (activeMeta) {
+        await openSessionGallery({
+          id: activeMeta.id,
+          subjectCode: activeMeta.subjectCode,
+          batchCode: activeMeta.batchCode,
+        } as TeacherSession);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to end session');
     }
@@ -930,6 +938,15 @@ export default function TeacherDashboardPage() {
           qrPayload={projectorData.qrPayload}
           onEndSession={endSession}
           onSessionEnded={loadAll}
+          onReviewPhotos={(meta) => {
+            setProjectorData(null);
+            loadAll();
+            openSessionGallery({
+              id: meta.id,
+              subjectCode: meta.subjectCode,
+              batchCode: meta.batchCode,
+            } as TeacherSession);
+          }}
           onClose={() => {
             setProjectorData(null);
             loadAll();

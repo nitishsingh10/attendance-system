@@ -33,7 +33,7 @@ interface DashboardSummary {
 }
 
 export default function MobileHomeScreen() {
-  const { user, profile, deviceBoundHere, refresh } = useMobileAuth();
+  const { user, profile, mlSettings, deviceBoundHere, refresh } = useMobileAuth();
   const router = useRouter();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -57,7 +57,10 @@ export default function MobileHomeScreen() {
     setRefreshing(false);
   };
 
-  const faceReady = Boolean(profile?.faceEnrolled || profile?.alternativeVerificationMode);
+  const mlRequired = mlSettings.mlVerificationEnabled;
+  const faceReady = Boolean(
+    !mlRequired || profile?.faceEnrolled || profile?.alternativeVerificationMode
+  );
   const readyToMark = deviceBoundHere && faceReady;
 
   const lowAttendanceCourses = (summary?.courses || []).filter(
@@ -125,9 +128,11 @@ export default function MobileHomeScreen() {
                 ? 'Enrolled'
                 : profile?.alternativeVerificationMode
                   ? 'Manual'
-                  : 'Pending'
+                  : mlRequired
+                    ? 'Pending'
+                    : 'Photo Mode'
             }
-            hint="Encrypted"
+            hint={mlRequired ? 'Encrypted' : 'Live Proof'}
             icon="scan-outline"
             accentColor={faceReady ? Colors.emeraldText : Colors.amberText}
           />

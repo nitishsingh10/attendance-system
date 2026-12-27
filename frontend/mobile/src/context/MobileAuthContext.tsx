@@ -32,10 +32,16 @@ export interface MobileActiveDevice {
   status: string;
 }
 
+export interface MobileMlSettings {
+  mlVerificationEnabled: boolean;
+  mlSelfTrainingEnabled: boolean;
+}
+
 interface MobileAuthContextValue {
   user: MobileUser | null;
   profile: MobileStudentProfile | null;
   activeDevice: MobileActiveDevice | null;
+  mlSettings: MobileMlSettings;
   localDeviceId: string | null;
   deviceBoundHere: boolean;
   loading: boolean;
@@ -51,6 +57,10 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   const [user, setUser] = useState<MobileUser | null>(null);
   const [profile, setProfile] = useState<MobileStudentProfile | null>(null);
   const [activeDevice, setActiveDevice] = useState<MobileActiveDevice | null>(null);
+  const [mlSettings, setMlSettings] = useState<MobileMlSettings>({
+    mlVerificationEnabled: false,
+    mlSelfTrainingEnabled: false,
+  });
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
   const [deviceBoundHere, setDeviceBoundHere] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
@@ -74,11 +84,18 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
         user: MobileUser;
         profile: MobileStudentProfile | null;
         activeDevice: MobileActiveDevice | null;
+        settings?: MobileMlSettings;
       }>('/api/v1/auth/me');
 
       setUser(res.user);
       setProfile(res.profile);
       setActiveDevice(res.activeDevice);
+      setMlSettings(
+        res.settings || {
+          mlVerificationEnabled: false,
+          mlSelfTrainingEnabled: false,
+        }
+      );
 
       // Verify this physical phone actually holds the matching SecureStore Ed25519 private key
       const matchesServerKey = Boolean(
@@ -141,6 +158,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
     setUser(null);
     setProfile(null);
     setActiveDevice(null);
+    setMlSettings({ mlVerificationEnabled: false, mlSelfTrainingEnabled: false });
     setDeviceBoundHere(false);
   };
 
@@ -150,6 +168,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
         user,
         profile,
         activeDevice,
+        mlSettings,
         localDeviceId,
         deviceBoundHere,
         loading,

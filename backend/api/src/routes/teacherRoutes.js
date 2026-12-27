@@ -26,6 +26,7 @@ import {
 } from '../db/schema.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { decryptAESGCM } from '../services/cryptoService.js';
+import { processFacultyFeedback } from '../services/mlFeedbackService.js';
 import { env } from '../config/env.js';
 import { fetchTeacherGoogleCalendarEvents } from '../services/googleAuthService.js';
 import { logAudit } from '../services/auditService.js';
@@ -504,7 +505,14 @@ router.post('/attendance/:recordId/review', async (req, res, next) => {
       req,
     });
 
-    res.json({ record: updated });
+    const rlResult = await processFacultyFeedback({
+      record,
+      session,
+      facultyDecision: body.decision,
+      facultyId: req.user.id,
+    });
+
+    res.json({ record: updated, rlFeedback: rlResult });
   } catch (err) {
     next(err);
   }
@@ -678,6 +686,13 @@ router.post('/sessions/:sessionId/manual-attendance', async (req, res, next) => 
     });
     if (!session) return res.status(404).json({ error: 'Session not found' });
 
+    const existingRecord = await db.query.attendanceRecords.findFirst({
+      where: and(
+        eq(attendanceRecords.sessionId, sessionId),
+        eq(attendanceRecords.studentId, body.studentId)
+      ),
+    });
+
     const now = new Date();
     const [record] = await db
       .insert(attendanceRecords)
@@ -717,7 +732,16 @@ router.post('/sessions/:sessionId/manual-attendance', async (req, res, next) => 
       req,
     });
 
-    res.json({ record });
+    const rlResult = existingRecord
+      ? await processFacultyFeedback({
+          record: existingRecord,
+          session,
+          facultyDecision: body.status,
+          facultyId: req.user.id,
+        })
+      : null;
+
+    res.json({ record, rlFeedback: rlResult });
   } catch (err) {
     next(err);
   }

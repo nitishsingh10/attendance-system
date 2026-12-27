@@ -24,7 +24,8 @@ import {
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 export default function MobileProfileScreen() {
-  const { user, profile, activeDevice, deviceBoundHere, refresh, signOut } = useMobileAuth();
+  const { user, profile, activeDevice, mlSettings, deviceBoundHere, refresh, signOut } =
+    useMobileAuth();
   const router = useRouter();
   const [busy, setBusy] = useState(false);
 
@@ -210,7 +211,9 @@ export default function MobileProfileScreen() {
                   ? 'ENROLLED'
                   : profile?.alternativeVerificationMode
                     ? 'MANUAL'
-                    : 'PENDING'}
+                    : mlSettings.mlVerificationEnabled
+                      ? 'PENDING'
+                      : 'OPTIONAL (ML OFF)'}
               </Text>
             </View>
           </View>
@@ -218,7 +221,9 @@ export default function MobileProfileScreen() {
           <Text style={styles.cardSub}>
             {profile?.faceEnrolled
               ? 'AES-256-GCM encrypted embedding stored on server.'
-              : 'Enroll your face once to verify classroom attendance.'}
+              : mlSettings.mlVerificationEnabled
+                ? 'Enroll your face once to verify classroom attendance.'
+                : 'Optional while Admin is in Photo Gallery mode. You may still pre-enroll your Day-1 baseline face.'}
           </Text>
 
           <TouchableOpacity

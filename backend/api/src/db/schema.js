@@ -274,6 +274,11 @@ export const biometricTemplates = pgTable('biometric_templates', {
   encryptedEmbedding: text('encrypted_embedding').notNull(),
   iv: text('iv').notNull(),
   authTag: text('auth_tag').notNull(),
+  // Baseline Day-1 embedding encrypted separately to prevent EMA poisoning over time
+  encryptedBaselineEmbedding: text('encrypted_baseline_embedding'),
+  baselineIv: text('baseline_iv'),
+  baselineAuthTag: text('baseline_auth_tag'),
+  samplesCount: integer('samples_count').notNull().default(1),
   keyVersion: text('key_version').notNull().default('v1'),
   modelName: text('model_name').notNull(),
   embeddingDim: integer('embedding_dim').notNull(),
@@ -397,5 +402,51 @@ export const auditLogs = pgTable(
   (table) => [
     index('audit_logs_actor_idx').on(table.actorId),
     index('audit_logs_created_idx').on(table.createdAt),
+  ]
+);
+
+// --- 9. Runtime System Settings & RL Human-in-the-Loop Feedback ---
+
+export const systemSettings = pgTable('system_settings', {
+  id: text('id').primaryKey().default('global'),
+  mlVerificationEnabled: boolean('ml_verification_enabled').notNull().default(false),
+  mlSelfTrainingEnabled: boolean('ml_self_training_enabled').notNull().default(false),
+  faceStrongThreshold: real('face_strong_threshold').notNull().default(0.44),
+  faceBorderlineThreshold: real('face_borderline_threshold').notNull().default(0.34),
+  faceHardMismatchThreshold: real('face_hard_mismatch_threshold').notNull().default(0.20),
+  envContextThreshold: real('env_context_threshold').notNull().default(0.52),
+  livenessPassThreshold: real('liveness_pass_threshold').notNull().default(0.60),
+  lastCalibratedAt: timestamp('last_calibrated_at', { withTimezone: true }),
+  updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const mlFeedbackEvents = pgTable(
+  'ml_feedback_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    recordId: uuid('record_id')
+      .notNull()
+      .references(() => attendanceRecords.id, { onDelete: 'cascade' }),
+    sessionId: uuid('session_id')
+      .notNull()
+      .references(() => attendanceSessions.id, { onDelete: 'cascade' }),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    classroomId: uuid('classroom_id').references(() => classrooms.id, { onDelete: 'set null' }),
+    initialStatus: attendanceStatusEnum('initial_status').notNull(),
+    facultyDecision: attendanceStatusEnum('faculty_decision').notNull(),
+    reward: real('reward').notNull(),
+    faceConfidence: real('face_confidence'),
+    environmentConfidence: real('environment_confidence'),
+    livenessScore: real('liveness_score'),
+    templateUpdated: boolean('template_updated').notNull().default(false),
+    classroomUpdated: boolean('classroom_updated').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('ml_feedback_record_idx').on(table.recordId),
+    index('ml_feedback_created_idx').on(table.createdAt),
   ]
 );

@@ -14,6 +14,11 @@ import {
 import { resolveRoleFromEmail } from '../src/services/googleAuthService.js';
 import { evaluateVerificationPolicy } from '../src/services/riskPolicyService.js';
 import {
+  computeRlReward,
+  cosineSimilarityArrays,
+  normalizeVector,
+} from '../src/services/mlFeedbackService.js';
+import {
   generateRotatingQrFrame,
   verifyRotatingQrToken,
   redis,
@@ -167,4 +172,54 @@ test('Sub-2-second rotating QR credential validates live frames and rejects scre
   assert.equal(tampered.reason, 'invalid_qr_token_mac');
 
   await redis.quit();
+});
+
+test('RL reward shaping, vector math, and dynamic calibrated policy thresholds work accurately', () => {
+  assert.equal(computeRlReward('approved', 'rejected'), -2.0);
+  assert.equal(computeRlReward('flagged', 'approved'), 1.0);
+  assert.equal(computeRlReward('flagged', 'rejected'), 1.0);
+  assert.equal(computeRlReward('rejected', 'approved'), -1.0);
+  assert.equal(computeRlReward('approved', 'approved'), 0.2);
+
+  const unitA = normalizeVector([3, 4, 0]);
+  const unitB = normalizeVector([3, 4, 0]);
+  const ortho = normalizeVector([-4, 3, 0]);
+  assert.ok(Math.abs(cosineSimilarityArrays(unitA, unitB) - 1) < 1e-6);
+  assert.ok(Math.abs(cosineSimilarityArrays(unitA, ortho)) < 1e-6);
+
+  const baseInput = {
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: true,
+    mlResult: {
+      face: { face_detected: true, matched: true, confidence: 0.41 },
+      liveness: { passed: true, score: 0.65, flags: [] },
+      environment: { matched: true, confidence: 0.56 },
+    },
+  };
+
+  // Rejected/flagged under stricter threshold, approved under calibrated threshold
+  const strict = evaluateVerificationPolicy({
+    ...baseInput,
+    thresholds: {
+      faceStrongThreshold: 0.45,
+      faceBorderlineThreshold: 0.36,
+      faceHardMismatchThreshold: 0.20,
+      envContextThreshold: 0.52,
+      livenessPassThreshold: 0.60,
+    },
+  });
+  assert.equal(strict.decision, 'flagged');
+
+  const relaxed = evaluateVerificationPolicy({
+    ...baseInput,
+    thresholds: {
+      faceStrongThreshold: 0.39,
+      faceBorderlineThreshold: 0.31,
+      faceHardMismatchThreshold: 0.18,
+      envContextThreshold: 0.52,
+      livenessPassThreshold: 0.60,
+    },
+  });
+  assert.equal(relaxed.decision, 'approved');
 });

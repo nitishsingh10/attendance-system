@@ -19,6 +19,7 @@ import {
 import { issueAppToken, computeSpkiDerSha256Hex } from '../services/cryptoService.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { logAudit } from '../services/auditService.js';
+import { getSystemSettings } from '../services/systemSettingsService.js';
 import { env, getAllowedGoogleClientIds } from '../config/env.js';
 
 const router = express.Router();
@@ -190,18 +191,25 @@ async function handleVerifiedGoogleProfile({ profile, oauthTokensPayload = null,
  * GET /api/v1/auth/config
  * Exposes non-secret public OAuth client ID status for frontend initialization.
  */
-router.get('/config', (_req, res) => {
-  const clientIds = getAllowedGoogleClientIds();
-  res.json({
-    googleClientConfigured: clientIds.length > 0,
-    googleClientId: clientIds[0] || null,
-    allowOpenTestRoles: env.ALLOW_OPEN_TEST_ROLES,
-    allowedDomains: {
-      student: 'pwioi.com',
-      teacher: 'pw.live',
-      admin: env.ADMIN_EMAIL,
-    },
-  });
+router.get('/config', async (_req, res, next) => {
+  try {
+    const clientIds = getAllowedGoogleClientIds();
+    const settings = await getSystemSettings();
+    res.json({
+      googleClientConfigured: clientIds.length > 0,
+      googleClientId: clientIds[0] || null,
+      allowOpenTestRoles: env.ALLOW_OPEN_TEST_ROLES,
+      mlVerificationEnabled: settings.mlVerificationEnabled,
+      mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+      allowedDomains: {
+        student: 'pwioi.com',
+        teacher: 'pw.live',
+        admin: env.ADMIN_EMAIL,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**
@@ -495,6 +503,8 @@ router.get('/me', authenticate, async (req, res, next) => {
       });
     }
 
+    const settings = await getSystemSettings();
+
     res.json({
       user: {
         id: req.user.id,
@@ -505,6 +515,10 @@ router.get('/me', authenticate, async (req, res, next) => {
         registrationCompleted: req.user.registrationCompleted,
       },
       profile,
+      settings: {
+        mlVerificationEnabled: settings.mlVerificationEnabled,
+        mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+      },
       activeDevice: activeDevice
         ? {
             id: activeDevice.id,
