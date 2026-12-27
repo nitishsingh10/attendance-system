@@ -17,6 +17,7 @@ import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { AppShell } from '@/components/AppShell';
 import { LiveQrProjector, ActiveSessionMeta } from '@/components/LiveQrProjector';
+import { AttendanceStatusPill } from '@/components/AttendanceStatusPill';
 
 interface TeacherSubject {
   id: string;
@@ -1008,20 +1009,12 @@ export default function TeacherDashboardPage() {
                           Photo
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => markManualAttendance(st.studentId, 'approved')}
-                        className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-700"
-                      >
-                        Mark Present
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => markManualAttendance(st.studentId, 'rejected')}
-                        className="rounded bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700"
-                      >
-                        Mark Absent
-                      </button>
+                      <AttendanceStatusPill
+                        pillId={`roster-${st.studentId}`}
+                        status={st.attendance?.status || null}
+                        compact
+                        onChange={(decision) => markManualAttendance(st.studentId, decision)}
+                      />
                     </div>
                   </div>
                 );
@@ -1191,21 +1184,12 @@ export default function TeacherDashboardPage() {
                         )}
                       </div>
 
-                      <div className="mt-4 flex gap-2 border-t border-slate-100 pt-3">
-                        <button
-                          type="button"
-                          onClick={() => reviewDecision(item.recordId, 'approved')}
-                          className="flex-1 rounded-lg bg-emerald-600 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                        >
-                          Mark Present
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => reviewDecision(item.recordId, 'rejected')}
-                          className="flex-1 rounded-lg bg-red-600 py-1.5 text-xs font-semibold text-white hover:bg-red-700"
-                        >
-                          Mark Absent
-                        </button>
+                      <div className="mt-4 border-t border-slate-100 pt-3">
+                        <AttendanceStatusPill
+                          pillId={`gallery-${item.recordId}`}
+                          status={item.status}
+                          onChange={(decision) => reviewDecision(item.recordId, decision)}
+                        />
                       </div>
                     </div>
                   );
