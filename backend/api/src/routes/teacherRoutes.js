@@ -19,11 +19,14 @@ import {
   calendarEvents,
   attendanceSessions,
   attendanceRecords,
+  attendanceEvidence,
   students,
   users,
   teachers,
 } from '../db/schema.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
+import { decryptAESGCM } from '../services/cryptoService.js';
+import { env } from '../config/env.js';
 import { fetchTeacherGoogleCalendarEvents } from '../services/googleAuthService.js';
 import { logAudit } from '../services/auditService.js';
 
@@ -75,14 +78,109 @@ router.get('/classrooms', async (_req, res, next) => {
 });
 
 /**
+ * Syncs Google Calendar events for a teacher and auto-links matching subjects, batches, and classrooms.
+ */
+async function syncTeacherCalendarEvents(teacherUserId) {
+  const liveEvents = await fetchTeacherGoogleCalendarEvents(teacherUserId);
+  const now = new Date();
+
+  const teacherAllocations = await db
+    .select({
+      id: batchSubjects.id,
+      subjectCode: subjects.code,
+      subjectName: subjects.name,
+      batchCode: batches.code,
+      batchName: batches.name,
+    })
+    .from(batchSubjects)
+    .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+    .innerJoin(batches, eq(batchSubjects.batchId, batches.id))
+    .where(and(eq(batchSubjects.teacherId, teacherUserId), eq(batchSubjects.isActive, true)));
+
+  const allClassrooms = await db.select().from(classrooms);
+
+  for (const ev of liveEvents) {
+    const haystack = `${ev.summary || ''} ${ev.description || ''} ${ev.location || ''}`.toLowerCase();
+
+    const matchedAlloc = teacherAllocations.find(
+      (a) =>
+        haystack.includes(a.subjectCode.toLowerCase()) ||
+        (a.subjectName.length >= 4 && haystack.includes(a.subjectName.toLowerCase())) ||
+        haystack.includes(a.batchCode.toLowerCase())
+    );
+
+    const matchedRoom = allClassrooms.find(
+      (c) =>
+        haystack.includes(c.code.toLowerCase()) ||
+        (c.name.length >= 4 && haystack.includes(c.name.toLowerCase()))
+    );
+
+    const existing = await db.query.calendarEvents.findFirst({
+      where: and(
+        eq(calendarEvents.teacherId, teacherUserId),
+        eq(calendarEvents.googleEventId, ev.googleEventId)
+      ),
+    });
+
+    const autoBatchSubjectId = existing?.batchSubjectId ?? matchedAlloc?.id ?? null;
+    const autoClassroomId = existing?.classroomId ?? matchedRoom?.id ?? null;
+
+    await db
+      .insert(calendarEvents)
+      .values({
+        teacherId: teacherUserId,
+        googleEventId: ev.googleEventId,
+        summary: ev.summary,
+        description: ev.description,
+        location: ev.location,
+        startTime: ev.startTime,
+        endTime: ev.endTime,
+        batchSubjectId: autoBatchSubjectId,
+        classroomId: autoClassroomId,
+        syncedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: [calendarEvents.teacherId, calendarEvents.googleEventId],
+        set: {
+          summary: ev.summary,
+          description: ev.description,
+          location: ev.location,
+          startTime: ev.startTime,
+          endTime: ev.endTime,
+          batchSubjectId: autoBatchSubjectId,
+          classroomId: autoClassroomId,
+          syncedAt: now,
+        },
+      });
+  }
+
+  await db
+    .update(teachers)
+    .set({ lastCalendarSyncAt: now, updatedAt: now })
+    .where(eq(teachers.userId, teacherUserId));
+
+  return liveEvents.length;
+}
+
+/**
  * GET /api/v1/teacher/calendar/events
- * Returns calendar events previously synced from the teacher's Google Calendar.
+ * Returns calendar events synced from the teacher's Google Calendar (auto-syncing if stale).
  */
 router.get('/calendar/events', async (req, res, next) => {
   try {
     const teacherProfile = await db.query.teachers.findFirst({
       where: eq(teachers.userId, req.user.id),
     });
+
+    const tenMinsAgo = Date.now() - 10 * 60 * 1000;
+    const needsAutoSync =
+      Boolean(teacherProfile?.calendarConnected) &&
+      (!teacherProfile?.lastCalendarSyncAt ||
+        new Date(teacherProfile.lastCalendarSyncAt).getTime() < tenMinsAgo);
+
+    if (needsAutoSync) {
+      await syncTeacherCalendarEvents(req.user.id).catch(() => null);
+    }
 
     const events = await db
       .select({
@@ -117,46 +215,14 @@ router.get('/calendar/events', async (req, res, next) => {
  */
 router.post('/calendar/sync', async (req, res, next) => {
   try {
-    const liveEvents = await fetchTeacherGoogleCalendarEvents(req.user.id);
-    const now = new Date();
-
-    for (const ev of liveEvents) {
-      await db
-        .insert(calendarEvents)
-        .values({
-          teacherId: req.user.id,
-          googleEventId: ev.googleEventId,
-          summary: ev.summary,
-          description: ev.description,
-          location: ev.location,
-          startTime: ev.startTime,
-          endTime: ev.endTime,
-          syncedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [calendarEvents.teacherId, calendarEvents.googleEventId],
-          set: {
-            summary: ev.summary,
-            description: ev.description,
-            location: ev.location,
-            startTime: ev.startTime,
-            endTime: ev.endTime,
-            syncedAt: now,
-          },
-        });
-    }
-
-    await db
-      .update(teachers)
-      .set({ lastCalendarSyncAt: now, updatedAt: now })
-      .where(eq(teachers.userId, req.user.id));
+    const syncedCount = await syncTeacherCalendarEvents(req.user.id);
 
     await logAudit({
       actorId: req.user.id,
       actorRole: 'teacher',
       action: 'TEACHER_SYNCED_GOOGLE_CALENDAR',
       entityType: 'calendar',
-      metadata: { syncedCount: liveEvents.length },
+      metadata: { syncedCount },
       req,
     });
 
@@ -166,7 +232,7 @@ router.post('/calendar/sync', async (req, res, next) => {
       .where(eq(calendarEvents.teacherId, req.user.id))
       .orderBy(asc(calendarEvents.startTime));
 
-    res.json({ syncedCount: liveEvents.length, events: stored });
+    res.json({ syncedCount, events: stored });
   } catch (err) {
     next(err);
   }
@@ -307,6 +373,7 @@ router.get('/review-queue', async (req, res, next) => {
         livenessChallengeType: attendanceRecords.livenessChallengeType,
         riskLevel: attendanceRecords.riskLevel,
         riskFlags: attendanceRecords.riskFlags,
+        evidenceReferenceId: attendanceRecords.evidenceReferenceId,
         reviewNotes: attendanceRecords.reviewNotes,
         submittedAt: attendanceRecords.submittedAt,
         reviewedAt: attendanceRecords.reviewedAt,
@@ -322,7 +389,68 @@ router.get('/review-queue', async (req, res, next) => {
       .orderBy(desc(attendanceRecords.submittedAt))
       .limit(150);
 
-    res.json({ records: rows });
+    res.json({
+      records: rows.map((r) => ({
+        ...r,
+        hasEvidencePhoto: Boolean(r.evidenceReferenceId),
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/teacher/attendance/:recordId/evidence
+ * Decrypts and returns the temporary verification photo uploaded by a student for manual review.
+ * Audited per Section 10 privacy controls.
+ */
+router.get('/attendance/:recordId/evidence', async (req, res, next) => {
+  try {
+    const recordId = z.string().uuid().parse(req.params.recordId);
+    const record = await db.query.attendanceRecords.findFirst({
+      where: eq(attendanceRecords.id, recordId),
+    });
+    if (!record) return res.status(404).json({ error: 'Attendance record not found' });
+
+    const session = await db.query.attendanceSessions.findFirst({
+      where: and(
+        eq(attendanceSessions.id, record.sessionId),
+        eq(attendanceSessions.teacherId, req.user.id)
+      ),
+    });
+    if (!session) return res.status(403).json({ error: 'You do not own this attendance session.' });
+
+    const evidence = await db.query.attendanceEvidence.findFirst({
+      where: eq(attendanceEvidence.recordId, recordId),
+    });
+    if (!evidence || new Date(evidence.expiresAt) <= new Date()) {
+      return res.status(404).json({ error: 'Verification photo is unavailable or has expired.' });
+    }
+
+    const base64 = decryptAESGCM(
+      {
+        ciphertext: evidence.encryptedImage,
+        iv: evidence.iv,
+        authTag: evidence.authTag,
+      },
+      env.BIOMETRIC_ENCRYPTION_KEY
+    );
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'teacher',
+      action: 'FACULTY_VIEWED_EVIDENCE_PHOTO',
+      entityType: 'attendance_record',
+      entityId: recordId,
+      metadata: { studentId: record.studentId, sessionId: record.sessionId },
+      req,
+    });
+
+    res.json({
+      dataUrl: `data:${evidence.mimeType};base64,${base64}`,
+      expiresAt: evidence.expiresAt,
+    });
   } catch (err) {
     next(err);
   }
@@ -419,10 +547,18 @@ router.get('/sessions/:sessionId/roster', async (req, res, next) => {
 
     const recordMap = new Map(records.map((r) => [r.studentId, r]));
 
-    const roster = batchStudents.map((st) => ({
-      ...st,
-      attendance: recordMap.get(st.studentId) || null,
-    }));
+    const roster = batchStudents.map((st) => {
+      const rec = recordMap.get(st.studentId);
+      return {
+        ...st,
+        attendance: rec
+          ? {
+              ...rec,
+              hasEvidencePhoto: Boolean(rec.evidenceReferenceId),
+            }
+          : null,
+      };
+    });
 
     res.json({ roster });
   } catch (err) {

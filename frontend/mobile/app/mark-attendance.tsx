@@ -67,7 +67,7 @@ export default function MarkAttendanceScreen() {
 
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
-  const { localDeviceId, deviceBoundHere } = useMobileAuth();
+  const { localDeviceId, deviceBoundHere, profile } = useMobileAuth();
   const router = useRouter();
 
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
@@ -137,7 +137,7 @@ export default function MarkAttendanceScreen() {
     }
   };
 
-  const captureAndSubmit = async () => {
+  const captureAndSubmit = async (manualVerificationRequested = false) => {
     if (!cameraRef.current || !challengeData || !localDeviceId) return;
     setSubmitting(true);
     try {
@@ -148,13 +148,16 @@ export default function MarkAttendanceScreen() {
 
       // Timed 3-frame capture so active liveness motion spans the prompt window
       const frames: string[] = [];
-      for (let i = 0; i < 3; i += 1) {
+      const targetFrames = manualVerificationRequested ? 1 : 3;
+      for (let i = 0; i < targetFrames; i += 1) {
         setCapturePhase(
-          i === 0
-            ? 'Capturing baseline (1/3)...'
-            : i === 1
-              ? 'Perform challenge now (2/3)...'
-              : 'Completing capture (3/3)...'
+          manualVerificationRequested
+            ? 'Capturing verification photo...'
+            : i === 0
+              ? 'Capturing baseline (1/3)...'
+              : i === 1
+                ? 'Perform challenge now (2/3)...'
+                : 'Completing capture (3/3)...'
         );
         const photo = await cameraRef.current.takePictureAsync({
           base64: true,
@@ -162,7 +165,7 @@ export default function MarkAttendanceScreen() {
           shutterSound: false,
         });
         if (photo?.base64) frames.push(photo.base64);
-        if (i < 2) {
+        if (i < targetFrames - 1) {
           await new Promise((r) => setTimeout(r, 650));
         }
       }
@@ -191,6 +194,7 @@ export default function MarkAttendanceScreen() {
           signedTimestamp,
           framesHash,
           framesBase64: frames,
+          manualVerificationRequested,
           deviceIntegrity: hardware.deviceIntegrity,
         }),
       });
@@ -308,16 +312,34 @@ export default function MarkAttendanceScreen() {
           </View>
 
           <View style={styles.footer}>
+            {!profile?.alternativeVerificationMode && (
+              <TouchableOpacity
+                style={[styles.btn, submitting && { opacity: 0.65 }]}
+                disabled={submitting}
+                onPress={() => captureAndSubmit(false)}
+              >
+                {submitting ? (
+                  <ActivityIndicator color="#FFFFFF" />
+                ) : (
+                  <Text style={styles.btnText}>Verify Face, Room &amp; Submit</Text>
+                )}
+              </TouchableOpacity>
+            )}
             <TouchableOpacity
-              style={[styles.btn, submitting && { opacity: 0.65 }]}
+              style={[
+                profile?.alternativeVerificationMode ? styles.btn : styles.secondaryBtn,
+                submitting && { opacity: 0.65 },
+              ]}
               disabled={submitting}
-              onPress={captureAndSubmit}
+              onPress={() => captureAndSubmit(true)}
             >
-              {submitting ? (
-                <ActivityIndicator color="#FFFFFF" />
-              ) : (
-                <Text style={styles.btnText}>Verify Face, Room &amp; Submit</Text>
-              )}
+              <Text
+                style={
+                  profile?.alternativeVerificationMode ? styles.btnText : styles.secondaryBtnText
+                }
+              >
+                Submit Photo for Manual Verification
+              </Text>
             </TouchableOpacity>
           </View>
         </>
@@ -485,6 +507,16 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   btnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '700' },
+  secondaryBtn: {
+    marginTop: 10,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: 14,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  secondaryBtnText: { color: Colors.textPrimary, fontSize: 13, fontWeight: '600' },
   cancelBtn: { paddingVertical: 14, alignItems: 'center' },
   cancelText: { color: Colors.textSecondary, fontSize: 14, fontWeight: '600' },
   resultBox: { flex: 1, justifyContent: 'center' },

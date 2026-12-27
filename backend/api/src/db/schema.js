@@ -360,6 +360,24 @@ export const attendanceRecords = pgTable(
   ]
 );
 
+// --- 7b. Temporary Encrypted Verification Evidence (Auto-Purged by Retention Worker) ---
+
+export const attendanceEvidence = pgTable(
+  'attendance_evidence',
+  {
+    recordId: uuid('record_id')
+      .primaryKey()
+      .references(() => attendanceRecords.id, { onDelete: 'cascade' }),
+    encryptedImage: text('encrypted_image').notNull(),
+    iv: text('iv').notNull(),
+    authTag: text('auth_tag').notNull(),
+    mimeType: text('mime_type').notNull().default('image/jpeg'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('attendance_evidence_expires_idx').on(table.expiresAt)]
+);
+
 // --- 8. Security & Compliance Audit Logs ---
 
 export const auditLogs = pgTable(

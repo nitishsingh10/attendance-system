@@ -7,7 +7,12 @@ import { Queue, Worker } from 'bullmq';
 import { lt, and, isNotNull, eq } from 'drizzle-orm';
 import { redis } from '../services/redisService.js';
 import { db } from '../db/index.js';
-import { biometricTemplates, attendanceRecords, students } from '../db/schema.js';
+import {
+  biometricTemplates,
+  attendanceRecords,
+  attendanceEvidence,
+  students,
+} from '../db/schema.js';
 import { logger } from '../utils/logger.js';
 
 export const RETENTION_QUEUE_NAME = 'privacy-retention';
@@ -35,6 +40,11 @@ export function startRetentionWorker() {
           logger.info('Purged expired biometric template', { studentId: row.studentId });
         }
 
+        const deletedEvidence = await db
+          .delete(attendanceEvidence)
+          .where(lt(attendanceEvidence.expiresAt, now))
+          .returning({ recordId: attendanceEvidence.recordId });
+
         const clearedEvidence = await db
           .update(attendanceRecords)
           .set({ evidenceReferenceId: null })
@@ -46,9 +56,10 @@ export function startRetentionWorker() {
           )
           .returning({ id: attendanceRecords.id });
 
-        if (clearedEvidence.length > 0) {
-          logger.info('Purged expired review evidence references', {
-            count: clearedEvidence.length,
+        if (clearedEvidence.length > 0 || deletedEvidence.length > 0) {
+          logger.info('Purged expired review evidence', {
+            deletedImages: deletedEvidence.length,
+            clearedRefs: clearedEvidence.length,
           });
         }
       }
