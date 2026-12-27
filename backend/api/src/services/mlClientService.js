@@ -6,11 +6,13 @@
 import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 
-function buildInternalHeaders() {
+function buildInternalHeaders(method, path, rawBody = '') {
   const timestamp = String(Date.now());
+  const bodyHash = crypto.createHash('sha256').update(rawBody).digest('hex');
+  const canonical = `${timestamp}:${method.toUpperCase()}:${path}:${bodyHash}`;
   const signature = crypto
     .createHmac('sha256', env.ML_INTERNAL_SECRET)
-    .update(timestamp)
+    .update(canonical)
     .digest('hex');
 
   return {
@@ -23,12 +25,13 @@ function buildInternalHeaders() {
 async function postToMl(path, body, timeoutMs = 25000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const rawBody = JSON.stringify(body);
 
   try {
     const res = await fetch(`${env.ML_SERVICE_URL}${path}`, {
       method: 'POST',
-      headers: buildInternalHeaders(),
-      body: JSON.stringify(body),
+      headers: buildInternalHeaders('POST', path, rawBody),
+      body: rawBody,
       signal: controller.signal,
     });
 
@@ -106,7 +109,7 @@ export async function runVerificationPipeline({
  */
 export async function checkMlHealth() {
   const res = await fetch(`${env.ML_SERVICE_URL}/health`, {
-    headers: buildInternalHeaders(),
+    headers: buildInternalHeaders('GET', '/health', ''),
   });
   return res.json();
 }

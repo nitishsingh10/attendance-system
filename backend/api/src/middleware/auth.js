@@ -28,6 +28,7 @@ export async function authenticate(req, res, next) {
     }
 
     req.user = user;
+    req.authClientType = payload.clientType === 'mobile' ? 'mobile' : 'web';
     next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired authentication token' });

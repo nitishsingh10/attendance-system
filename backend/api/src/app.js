@@ -66,6 +66,26 @@ export function createApp() {
     })
   );
 
+  // Stricter per-IP limits on authentication and live challenge minting endpoints
+  app.use(
+    '/api/v1/auth',
+    rateLimit({
+      windowMs: 60 * 1000,
+      max: 45,
+      standardHeaders: true,
+      legacyHeaders: false,
+    })
+  );
+  app.use(
+    '/api/v1/sessions/:code/challenge',
+    rateLimit({
+      windowMs: 60 * 1000,
+      max: 30,
+      standardHeaders: true,
+      legacyHeaders: false,
+    })
+  );
+
   app.get('/health', async (_req, res) => {
     const checks = { api: 'ok', postgres: 'unknown', redis: 'unknown', mlService: 'unknown' };
     try {

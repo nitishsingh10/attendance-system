@@ -22,7 +22,7 @@ import {
 import { env } from '../config/env.js';
 import { decryptAESGCM, encryptAESGCM } from './cryptoService.js';
 import { enrollClassroomReference, enrollFaceEmbedding } from './mlClientService.js';
-import { getSystemSettings } from './systemSettingsService.js';
+import { DEFAULT_SYSTEM_SETTINGS, getSystemSettings } from './systemSettingsService.js';
 import { logger } from '../utils/logger.js';
 
 const EMA_ALPHA = 0.12;
@@ -89,10 +89,11 @@ export async function calibrateThresholdsFromFeedback() {
     return { calibrated: false, reason: 'no_feedback_events', settings };
   }
 
-  let faceStrong = settings.faceStrongThreshold;
-  let faceBorderline = settings.faceBorderlineThreshold;
-  let envThreshold = settings.envContextThreshold;
-  let livenessPass = settings.livenessPassThreshold;
+  // Always compute offsets from clean baseline defaults so repeated calibrations stay idempotent
+  let faceStrong = DEFAULT_SYSTEM_SETTINGS.faceStrongThreshold;
+  let faceBorderline = DEFAULT_SYSTEM_SETTINGS.faceBorderlineThreshold;
+  let envThreshold = DEFAULT_SYSTEM_SETTINGS.envContextThreshold;
+  let livenessPass = DEFAULT_SYSTEM_SETTINGS.livenessPassThreshold;
 
   for (const ev of events) {
     if (ev.initialStatus === 'approved' && ev.facultyDecision === 'rejected') {
@@ -146,6 +147,37 @@ export async function processFacultyFeedback({
     const settings = await getSystemSettings();
     if (!settings.mlVerificationEnabled || !settings.mlSelfTrainingEnabled) {
       return { executed: false, reason: 'self_training_disabled' };
+    }
+
+    const existingEvent = await db.query.mlFeedbackEvents.findFirst({
+      where: eq(mlFeedbackEvents.recordId, record.id),
+    });
+
+    if (existingEvent) {
+      // Never re-adapt template/classroom on the exact same photo if faculty clicks repeatedly;
+      // only update the recorded final decision & reward relative to original ML status.
+      if (existingEvent.facultyDecision === facultyDecision) {
+        return {
+          executed: false,
+          reason: 'duplicate_feedback_ignored',
+          reward: existingEvent.reward,
+        };
+      }
+      const updatedReward = computeRlReward(existingEvent.initialStatus, facultyDecision);
+      await db
+        .update(mlFeedbackEvents)
+        .set({
+          facultyDecision,
+          reward: updatedReward,
+        })
+        .where(eq(mlFeedbackEvents.id, existingEvent.id));
+      await calibrateThresholdsFromFeedback();
+      return {
+        executed: true,
+        reward: updatedReward,
+        templateUpdated: existingEvent.templateUpdated,
+        classroomUpdated: existingEvent.classroomUpdated,
+      };
     }
 
     const reward = computeRlReward(record.status, facultyDecision);

@@ -28,10 +28,22 @@ const router = express.Router();
  * Shared sign-in processor after Google verifies the user's identity.
  * Enforces strict domain and admin-allowlist rules for teachers.
  */
-async function handleVerifiedGoogleProfile({ profile, oauthTokensPayload = null, req, roleHint = null }) {
+async function handleVerifiedGoogleProfile({
+  profile,
+  oauthTokensPayload = null,
+  req,
+  roleHint = null,
+  clientType = 'web',
+}) {
   let user = await db.query.users.findFirst({
     where: eq(users.email, profile.email),
   });
+
+  if (user?.googleSub && user.googleSub !== profile.sub) {
+    const err = new Error('Google account subject mismatch for this email. Contact Administrator.');
+    err.statusCode = 403;
+    throw err;
+  }
 
   // Preserve admin-configured teacher role for existing accounts during open test mode
   const isAdminEmail = profile.email === env.ADMIN_EMAIL.toLowerCase().trim();
@@ -161,6 +173,7 @@ async function handleVerifiedGoogleProfile({ profile, oauthTokensPayload = null,
     sub: user.id,
     email: user.email,
     role: user.role,
+    clientType,
   });
 
   await logAudit({
@@ -225,10 +238,12 @@ router.post('/google/id-token', async (req, res, next) => {
       })
       .parse(req.body);
     const profile = await verifyGoogleIdToken(body.idToken);
+    const clientType = req.headers['x-client-platform'] === 'mobile-app' ? 'mobile' : 'web';
     const result = await handleVerifiedGoogleProfile({
       profile,
       req,
       roleHint: body.roleHint || null,
+      clientType,
     });
     res.json(result);
   } catch (err) {
@@ -280,6 +295,24 @@ router.post('/google/code', async (req, res, next) => {
   }
 });
 
+export function isValidMobileReturnUrl(returnUrl) {
+  if (!returnUrl || typeof returnUrl !== 'string') return false;
+  try {
+    const parsed = new URL(returnUrl);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === 'pwatt:' || parsed.protocol === 'exp:') return true;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function signMobileState(returnUrl) {
   const payload = Buffer.from(
     JSON.stringify({ returnUrl, exp: Date.now() + 5 * 60 * 1000 })
@@ -292,11 +325,12 @@ function verifyMobileState(state) {
   const [payload, sig] = String(state || '').split('.');
   if (!payload || !sig) return null;
   const expected = crypto.createHmac('sha256', env.JWT_SECRET).update(payload).digest('base64url');
-  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
   if (!parsed.exp || Date.now() > parsed.exp) return null;
-  // Restrict returnUrl to Expo Go (exp://), app scheme (pwatt://), or localhost
-  if (!/^(exp:\/\/|pwatt:\/\/|http:\/\/localhost)/.test(parsed.returnUrl)) return null;
+  if (!isValidMobileReturnUrl(parsed.returnUrl)) return null;
   return parsed.returnUrl;
 }
 
@@ -308,7 +342,7 @@ function verifyMobileState(state) {
 router.get('/google/mobile-start', (req, res, next) => {
   try {
     const returnUrl = typeof req.query.returnUrl === 'string' ? req.query.returnUrl : '';
-    if (!/^(exp:\/\/|pwatt:\/\/|http:\/\/localhost)/.test(returnUrl)) {
+    if (!isValidMobileReturnUrl(returnUrl)) {
       return res.status(400).json({ error: 'Invalid mobile returnUrl scheme.' });
     }
     const callbackUri = `${env.PUBLIC_API_URL.replace(/\/$/, '')}/api/v1/auth/google/mobile-callback`;
@@ -348,6 +382,7 @@ router.get('/google/mobile-callback', async (req, res) => {
       profile,
       oauthTokensPayload: tokens,
       req,
+      clientType: 'mobile',
     });
     if (result.user.role !== 'student') {
       target.searchParams.set('error', 'Mobile app login is exclusively for @pwioi.com students.');
@@ -392,6 +427,13 @@ router.get('/batches', authenticate, async (_req, res, next) => {
  */
 router.post('/student/register', authenticate, requireRole('student'), async (req, res, next) => {
   try {
+    if (req.user.registrationCompleted) {
+      return res.status(409).json({
+        error: 'Student registration and batch allocation are already locked. Contact Admin to update.',
+        code: 'REGISTRATION_ALREADY_COMPLETED',
+      });
+    }
+
     const body = z
       .object({
         fullName: z.string().min(2).max(120),

@@ -74,35 +74,64 @@ export function LiveQrProjector({
     return () => clearInterval(timer);
   }, [status, onSessionEnded]);
 
-  // Subscribe to Server-Sent Events pushing the 1-second rotating QR payload & countdown
+  // Subscribe to Server-Sent Events via Authorization header (never leak JWT in URL query string)
   useEffect(() => {
     const token = getStoredToken();
     if (!token) return;
 
+    const controller = new AbortController();
     const url = `${API_BASE_URL}/api/v1/sessions/${encodeURIComponent(
       session.sessionPublicCode
-    )}/qr-stream?token=${encodeURIComponent(token)}`;
-    const source = new EventSource(url);
+    )}/qr-stream`;
 
-    source.onmessage = (event) => {
+    (async () => {
       try {
-        const data = JSON.parse(event.data);
-        setRemainingSeconds(data.remainingSeconds);
-        setStatus(data.status);
-        if (data.qrPayload) {
-          setActivePayload(data.qrPayload);
-        }
-        if (data.status !== 'active' || data.remainingSeconds <= 0) {
-          setStatus('ended');
-          onSessionEnded?.();
-          source.close();
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+          for (const rawEvent of events) {
+            const dataLine = rawEvent
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!dataLine) continue;
+            try {
+              const data = JSON.parse(dataLine.slice(5).trim());
+              setRemainingSeconds(data.remainingSeconds);
+              setStatus(data.status);
+              if (data.qrPayload) {
+                setActivePayload(data.qrPayload);
+              }
+              if (data.status !== 'active' || data.remainingSeconds <= 0) {
+                setStatus('ended');
+                onSessionEnded?.();
+                controller.abort();
+                return;
+              }
+            } catch {
+              // Ignore malformed SSE tick
+            }
+          }
         }
       } catch {
-        // Ignore malformed SSE tick
+        // Ignore abort / transient stream disconnect (local timer fallback keeps UI smooth)
       }
-    };
+    })();
 
-    return () => source.close();
+    return () => controller.abort();
   }, [session.sessionPublicCode, onSessionEnded]);
 
   const mins = Math.floor(remainingSeconds / 60);

@@ -30,8 +30,7 @@ export function globalErrorHandler(err, req, res, _next) {
   // PostgreSQL unique constraint violation (e.g. duplicate attendance submission or roll number)
   if (err?.code === '23505') {
     return res.status(409).json({
-      error: err.detail || 'Resource conflict (duplicate entry)',
-      constraint: err.constraint,
+      error: 'Resource conflict: a duplicate record already exists.',
       requestId: req.requestId,
     });
   }
@@ -48,7 +47,8 @@ export function globalErrorHandler(err, req, res, _next) {
   }
 
   res.status(statusCode).json({
-    error: err.message || 'Internal server error',
+    error: statusCode >= 500 ? 'Internal server error' : err.message || 'Request failed',
+    ...(err.code && statusCode < 500 ? { code: err.code } : {}),
     requestId: req.requestId,
   });
 }

@@ -10,7 +10,10 @@ import {
   verifyDeviceSignature,
   computeSpkiDerSha256Hex,
   computeFramesHash,
+  issueAppToken,
+  verifyAppToken,
 } from '../src/services/cryptoService.js';
+import { isValidMobileReturnUrl } from '../src/routes/authRoutes.js';
 import { resolveRoleFromEmail } from '../src/services/googleAuthService.js';
 import { evaluateVerificationPolicy } from '../src/services/riskPolicyService.js';
 import {
@@ -222,4 +225,35 @@ test('RL reward shaping, vector math, and dynamic calibrated policy thresholds w
     },
   });
   assert.equal(relaxed.decision, 'approved');
+});
+
+test('Mobile OAuth returnUrl validation blocks open redirects and JWT clientType binds mobile vs web', async () => {
+  assert.equal(isValidMobileReturnUrl('pwatt://auth-callback'), true);
+  assert.equal(isValidMobileReturnUrl('exp://192.168.1.10:8081/--/auth-callback'), true);
+  assert.equal(isValidMobileReturnUrl('http://localhost:8081/auth-callback'), true);
+  assert.equal(isValidMobileReturnUrl('http://127.0.0.1:8081/auth-callback'), true);
+
+  // Open redirect / phishing hostnames & credentials must be rejected
+  assert.equal(isValidMobileReturnUrl('http://localhost.attacker.com/steal'), false);
+  assert.equal(isValidMobileReturnUrl('http://localhost@attacker.com/steal'), false);
+  assert.equal(isValidMobileReturnUrl('https://evil.example/callback'), false);
+  assert.equal(isValidMobileReturnUrl('javascript:alert(1)'), false);
+
+  const mobileJwt = await issueAppToken({
+    sub: 'user-1',
+    email: 's@pwioi.com',
+    role: 'student',
+    clientType: 'mobile',
+  });
+  const webJwt = await issueAppToken({
+    sub: 'user-1',
+    email: 's@pwioi.com',
+    role: 'student',
+    clientType: 'web',
+  });
+
+  const decodedMobile = await verifyAppToken(mobileJwt);
+  const decodedWeb = await verifyAppToken(webJwt);
+  assert.equal(decodedMobile.clientType, 'mobile');
+  assert.equal(decodedWeb.clientType, 'web');
 });

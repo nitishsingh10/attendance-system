@@ -156,11 +156,15 @@ export function verifyDeviceSignature({ publicKeyPem, keyAlgorithm, message, sig
 
 /**
  * Issues a signed application JWT for an authenticated user.
- * @param {{ sub: string, email: string, role: string }} claims
+ * @param {{ sub: string, email: string, role: string, clientType?: 'web' | 'mobile' }} claims
  * @returns {Promise<string>}
  */
 export async function issueAppToken(claims) {
-  return new SignJWT({ email: claims.email, role: claims.role })
+  return new SignJWT({
+    email: claims.email,
+    role: claims.role,
+    clientType: claims.clientType === 'mobile' ? 'mobile' : 'web',
+  })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(claims.sub)
     .setIssuedAt()

@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import time
 import cv2
 import numpy as np
@@ -17,14 +18,21 @@ from app.services.liveness_service import liveness_service
 client = TestClient(app)
 
 
-def _auth_headers() -> dict[str, str]:
+def _auth_headers(method: str, path: str, payload: dict) -> dict[str, str]:
+    raw_body = json.dumps(payload).encode("utf-8")
     ts = str(int(time.time() * 1000))
+    body_hash = hashlib.sha256(raw_body).hexdigest()
+    canonical = f"{ts}:{method.upper()}:{path}:{body_hash}"
     sig = hmac.new(
         settings.ml_internal_secret.encode("utf-8"),
-        ts.encode("utf-8"),
+        canonical.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return {"X-ML-Timestamp": ts, "X-ML-Signature": sig}
+    return {
+        "Content-Type": "application/json",
+        "X-ML-Timestamp": ts,
+        "X-ML-Signature": sig,
+    }
 
 
 def _encode_png(img: np.ndarray) -> str:
@@ -44,6 +52,25 @@ def test_internal_auth_blocks_unauthenticated_calls():
     assert res.status_code == 401
 
 
+def test_internal_auth_rejects_cross_endpoint_or_tampered_body_replay():
+    payload = {"images_base64": ["abc"]}
+    headers = _auth_headers("POST", "/v1/face/enroll", payload)
+    # Tampered body with valid signature for original payload must fail
+    res = client.post(
+        "/v1/face/enroll",
+        headers=headers,
+        data=json.dumps({"images_base64": ["tampered"]}),
+    )
+    assert res.status_code == 403
+    # Replaying signature across a different path must fail
+    res2 = client.post(
+        "/v1/environment/delete-reference",
+        headers=headers,
+        data=json.dumps(payload),
+    )
+    assert res2.status_code == 403
+
+
 def test_classroom_environment_enroll_and_match_with_face_masking(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "ml_data_dir", tmp_path)
 
@@ -54,15 +81,16 @@ def test_classroom_environment_enroll_and_match_with_face_masking(tmp_path, monk
     cv2.rectangle(room, (30, 30), (220, 110), (250, 250, 250), 3)
 
     b64 = _encode_png(room)
+    payload = {
+        "classroom_id": "test-room-101",
+        "image_base64": b64,
+        "angle_label": "front-center",
+        "lighting_condition": "daylight",
+    }
     res = client.post(
         "/v1/environment/enroll-classroom",
-        headers=_auth_headers(),
-        json={
-            "classroom_id": "test-room-101",
-            "image_base64": b64,
-            "angle_label": "front-center",
-            "lighting_condition": "daylight",
-        },
+        headers=_auth_headers("POST", "/v1/environment/enroll-classroom", payload),
+        data=json.dumps(payload),
     )
     assert res.status_code == 200
     data = res.json()
@@ -89,14 +117,15 @@ def test_liveness_flags_static_identical_frames():
 def test_pipeline_rejects_blank_or_no_face_frames():
     blank = np.full((320, 320, 3), 180, dtype=np.uint8)
     b64 = _encode_png(blank)
+    payload = {
+        "frames_base64": [b64, b64, b64],
+        "reference_embedding": [0.1] * 128,
+        "liveness_challenge": "blink",
+    }
     res = client.post(
         "/v1/pipeline/verify",
-        headers=_auth_headers(),
-        json={
-            "frames_base64": [b64, b64, b64],
-            "reference_embedding": [0.1] * 128,
-            "liveness_challenge": "blink",
-        },
+        headers=_auth_headers("POST", "/v1/pipeline/verify", payload),
+        data=json.dumps(payload),
     )
     assert res.status_code == 200
     body = res.json()

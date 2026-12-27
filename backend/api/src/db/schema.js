@@ -8,6 +8,7 @@
  * 4. Independent storage of verification signals (face, classroom environment, liveness, device, QR).
  * 5. Complete audit log trail for sensitive administrative, biometric, and review actions.
  */
+import { sql } from 'drizzle-orm';
 import {
   pgTable,
   pgEnum,
@@ -242,7 +243,12 @@ export const devices = pgTable(
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokedReason: text('revoked_reason'),
   },
-  (table) => [index('devices_student_status_idx').on(table.studentId, table.status)]
+  (table) => [
+    index('devices_student_status_idx').on(table.studentId, table.status),
+    uniqueIndex('devices_one_active_per_student_uidx')
+      .on(table.studentId)
+      .where(sql`${table.status} = 'active'`),
+  ]
 );
 
 export const deviceResetRequests = pgTable(
@@ -446,7 +452,7 @@ export const mlFeedbackEvents = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
-    index('ml_feedback_record_idx').on(table.recordId),
+    uniqueIndex('ml_feedback_record_uidx').on(table.recordId),
     index('ml_feedback_created_idx').on(table.createdAt),
   ]
 );

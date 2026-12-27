@@ -23,6 +23,7 @@ import {
   classrooms,
   students,
   devices,
+  users,
 } from '../db/schema.js';
 import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
 import { verifyAppToken } from '../services/cryptoService.js';
@@ -244,18 +245,24 @@ router.get('/:code/qr-stream', async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
     const rawToken =
-      (authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null) ||
-      (typeof req.query.token === 'string' ? req.query.token : null);
+      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
 
     if (!rawToken) return res.status(401).json({ error: 'Authentication required' });
 
     const payload = await verifyAppToken(rawToken);
     if (payload.role !== 'teacher') return res.status(403).json({ error: 'Forbidden' });
 
+    const teacherUser = await db.query.users.findFirst({
+      where: eq(users.id, payload.sub),
+    });
+    if (!teacherUser || !teacherUser.isActive || teacherUser.role !== 'teacher') {
+      return res.status(401).json({ error: 'Account is inactive or unauthorized' });
+    }
+
     const session = await loadAndRefreshSession(
       eq(attendanceSessions.sessionPublicCode, req.params.code.trim())
     );
-    if (!session || session.teacherId !== payload.sub) {
+    if (!session || session.teacherId !== teacherUser.id) {
       return res.status(404).json({ error: 'Session not found' });
     }
 
@@ -370,9 +377,9 @@ router.post(
   async (req, res, next) => {
     try {
       const clientPlatform = req.headers['x-client-platform'];
-      if (clientPlatform !== 'mobile-app') {
+      if (clientPlatform !== 'mobile-app' || req.authClientType !== 'mobile') {
         return res.status(403).json({
-          error: 'Attendance challenges can only be requested from the official Student Mobile App.',
+          error: 'Attendance challenges can only be requested from a mobile-authenticated Student App.',
         });
       }
 

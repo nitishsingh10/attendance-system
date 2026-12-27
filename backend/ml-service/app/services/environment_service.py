@@ -8,19 +8,33 @@ Maintains a strictly SEPARATE representation from facial identity:
 """
 
 import json
+import re
 import uuid
 from pathlib import Path
 from typing import Optional
 import cv2
 import numpy as np
+from fastapi import HTTPException, status
 
 from app.core.config import settings
 from app.services.image_utils import cosine_similarity
 
+SAFE_CLASSROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 
 class EnvironmentService:
     def _classroom_file(self, classroom_id: str) -> Path:
-        folder = settings.classrooms_dir / classroom_id
+        if not SAFE_CLASSROOM_ID_RE.fullmatch(classroom_id or ""):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid classroom_id format.",
+            )
+        folder = (settings.classrooms_dir / classroom_id).resolve()
+        if folder.parent != settings.classrooms_dir.resolve():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid classroom storage path.",
+            )
         folder.mkdir(parents=True, exist_ok=True)
         return folder / "references.json"
 

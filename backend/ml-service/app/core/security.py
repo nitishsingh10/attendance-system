@@ -7,11 +7,12 @@ preventing direct student or public access to biometric operations (Spec Section
 import hmac
 import hashlib
 import time
-from fastapi import Header, HTTPException, status
+from fastapi import Header, HTTPException, Request, status
 from app.core.config import settings
 
 
-def verify_internal_request(
+async def verify_internal_request(
+    request: Request,
     x_ml_timestamp: str | None = Header(default=None),
     x_ml_signature: str | None = Header(default=None),
 ) -> None:
@@ -36,9 +37,12 @@ def verify_internal_request(
             detail="Expired internal service authentication timestamp.",
         )
 
+    raw_body = await request.body()
+    body_hash = hashlib.sha256(raw_body).hexdigest()
+    canonical = f"{x_ml_timestamp}:{request.method.upper()}:{request.url.path}:{body_hash}"
     expected = hmac.new(
         settings.ml_internal_secret.encode("utf-8"),
-        x_ml_timestamp.encode("utf-8"),
+        canonical.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 

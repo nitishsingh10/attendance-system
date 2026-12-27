@@ -372,9 +372,9 @@ router.get('/device', async (req, res, next) => {
 
 router.post('/device/register', async (req, res, next) => {
   try {
-    if (req.headers['x-client-platform'] !== 'mobile-app') {
+    if (req.headers['x-client-platform'] !== 'mobile-app' || req.authClientType !== 'mobile') {
       return res.status(403).json({
-        error: 'Devices can only be cryptographically bound from the Student Mobile App.',
+        error: 'Devices can only be cryptographically bound from a mobile-authenticated Student App.',
       });
     }
 
@@ -411,18 +411,6 @@ router.post('/device/register', async (req, res, next) => {
       });
     }
 
-    const existingActive = await db.query.devices.findFirst({
-      where: and(eq(devices.studentId, req.user.id), eq(devices.status, 'active')),
-    });
-
-    if (existingActive) {
-      return res.status(409).json({
-        error:
-          'You already have an active registered device. Request an admin-approved device replacement first.',
-        activeDeviceId: existingActive.id,
-      });
-    }
-
     const publicKeyPem = normalizePublicKeyToPem(body.publicKey, body.keyAlgorithm);
     const attestationStatus = body.attestationToken
       ? 'token_provided_pending_verify'
@@ -430,20 +418,34 @@ router.post('/device/register', async (req, res, next) => {
         ? 'integrity_checked_ed25519'
         : 'key_bound';
 
-    const [created] = await db
-      .insert(devices)
-      .values({
-        studentId: req.user.id,
-        deviceFingerprint: body.deviceFingerprint,
-        deviceName: body.deviceName,
-        platform: body.platform,
-        osVersion: body.osVersion || null,
-        publicKeyPem,
-        keyAlgorithm: body.keyAlgorithm,
-        attestationStatus,
-        status: 'active',
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const existingInTx = await tx.query.devices.findFirst({
+        where: and(eq(devices.studentId, req.user.id), eq(devices.status, 'active')),
+      });
+      if (existingInTx) {
+        const conflict = new Error(
+          'You already have an active registered device. Request an admin-approved device replacement first.'
+        );
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+
+      const [row] = await tx
+        .insert(devices)
+        .values({
+          studentId: req.user.id,
+          deviceFingerprint: body.deviceFingerprint,
+          deviceName: body.deviceName,
+          platform: body.platform,
+          osVersion: body.osVersion || null,
+          publicKeyPem,
+          keyAlgorithm: body.keyAlgorithm,
+          attestationStatus,
+          status: 'active',
+        })
+        .returning();
+      return row;
+    });
 
     await logAudit({
       actorId: req.user.id,
@@ -518,8 +520,10 @@ router.post('/device/reset-request', async (req, res, next) => {
 
 router.post('/biometrics/enroll', async (req, res, next) => {
   try {
-    if (req.headers['x-client-platform'] !== 'mobile-app') {
-      return res.status(403).json({ error: 'Facial enrollment must be performed in the Mobile App.' });
+    if (req.headers['x-client-platform'] !== 'mobile-app' || req.authClientType !== 'mobile') {
+      return res.status(403).json({
+        error: 'Facial enrollment must be performed in a mobile-authenticated Student App.',
+      });
     }
 
     const body = z
@@ -658,10 +662,10 @@ router.post('/biometrics/withdraw', async (req, res, next) => {
 
 router.post('/attendance/submit', async (req, res, next) => {
   try {
-    // Enforce Mobile App only attendance marking
-    if (req.headers['x-client-platform'] !== 'mobile-app') {
+    // Enforce Mobile App only attendance marking (client header + mobile-scoped JWT)
+    if (req.headers['x-client-platform'] !== 'mobile-app' || req.authClientType !== 'mobile') {
       return res.status(403).json({
-        error: 'Attendance can only be marked from the Student Mobile App.',
+        error: 'Attendance can only be marked from a mobile-authenticated Student App.',
       });
     }
 
