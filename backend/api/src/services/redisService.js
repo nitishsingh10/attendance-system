@@ -129,7 +129,16 @@ export async function getOrRotateSessionKey(sessionId, rotationSeconds = env.QR_
  * Issues a short-lived, single-use cryptographic challenge bound to:
  * (session, current rotating key epoch, student, registered device).
  */
-export async function issueAttendanceChallenge({ sessionId, studentId, deviceId, rotationSeconds }) {
+export async function issueAttendanceChallenge({
+  sessionId,
+  studentId,
+  deviceId,
+  rotationSeconds,
+  gpsVerified = false,
+  gpsDistanceMeters = null,
+  ultrasonicVerified = false,
+  ultrasonicConfidence = null,
+}) {
   const activeKey = await getOrRotateSessionKey(sessionId, rotationSeconds);
   const challengeId = crypto.randomUUID();
   const nonce = crypto.randomBytes(24).toString('base64url');
@@ -152,6 +161,10 @@ export async function issueAttendanceChallenge({ sessionId, studentId, deviceId,
     keyCommitment,
     nonce,
     livenessChallenge,
+    gpsVerified: Boolean(gpsVerified),
+    gpsDistanceMeters,
+    ultrasonicVerified: Boolean(ultrasonicVerified),
+    ultrasonicConfidence,
     issuedAt,
     expiresAt,
   };

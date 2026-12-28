@@ -40,6 +40,7 @@ import {
 import { enrollFaceEmbedding, runVerificationPipeline } from '../services/mlClientService.js';
 import { evaluateVerificationPolicy } from '../services/riskPolicyService.js';
 import { getSystemSettings } from '../services/systemSettingsService.js';
+import { evaluateGeofence } from '../services/geofenceService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 
@@ -681,6 +682,16 @@ router.post('/attendance/submit', async (req, res, next) => {
         signedTimestamp: z.number().int(),
         framesHash: z.string().length(64),
         framesBase64: z.array(z.string().min(100)).min(1).max(6),
+        location: z
+          .object({
+            latitude: z.number().min(-90).max(90),
+            longitude: z.number().min(-180).max(180),
+            accuracyMeters: z.number().min(0).max(5000).optional().default(50),
+            isMocked: z.boolean().optional().default(false),
+            capturedAt: z.number().int(),
+          })
+          .optional()
+          .nullable(),
         manualVerificationRequested: z.boolean().optional().default(false),
         deviceIntegrity: z
           .object({
@@ -812,7 +823,47 @@ router.post('/attendance/submit', async (req, res, next) => {
       return res.status(403).json({ error: 'Device hardware mismatch detected.' });
     }
 
-    const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}:${computedFramesHash}`;
+    // 5. Re-verify mandatory GPS geofence & mock-location status on submission
+    const settings = await getSystemSettings();
+    const classroomRow = session.classroomId
+      ? await db.query.classrooms.findFirst({ where: eq(classrooms.id, session.classroomId) })
+      : null;
+
+    const geo = evaluateGeofence({
+      location: body.location,
+      classroom: classroomRow,
+      settings,
+    });
+    if (!geo.ok) {
+      if (geo.code === 'MOCK_LOCATION_DETECTED' || geo.code === 'OUTSIDE_CAMPUS_GEOFENCE') {
+        await recordFailedVerificationAttempt(session.id, req.user.id);
+        await logAudit({
+          actorId: req.user.id,
+          actorRole: 'student',
+          action: `ATTENDANCE_SUBMIT_${geo.code}`,
+          entityType: 'attendance_session',
+          entityId: session.id,
+          metadata: { distanceMeters: geo.distanceMeters ?? null, code: geo.code },
+          req,
+        });
+      }
+      return res.status(geo.httpStatus).json({
+        error: geo.error,
+        code: geo.code,
+        distanceMeters: geo.distanceMeters ?? null,
+      });
+    }
+
+    if (settings.ultrasonicRequired && !challengeResult.challenge.ultrasonicVerified) {
+      return res.status(401).json({
+        error: 'Classroom near-ultrasonic audio check was not verified on this challenge.',
+        code: 'ULTRASONIC_FAILED',
+      });
+    }
+
+    const latFixed = Number(body.location.latitude).toFixed(5);
+    const lngFixed = Number(body.location.longitude).toFixed(5);
+    const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}:${computedFramesHash}:${latFixed}:${lngFixed}`;
     const deviceSignatureValid = verifyDeviceSignature({
       publicKeyPem: device.publicKeyPem,
       keyAlgorithm: device.keyAlgorithm,
@@ -834,8 +885,12 @@ router.post('/attendance/submit', async (req, res, next) => {
       return res.status(401).json({ error: 'Cryptographic device signature verification failed.' });
     }
 
-    // 5. Check global runtime ML settings controlled by Admin
-    const settings = await getSystemSettings();
+    const resolvedGpsDistance =
+      geo.distanceMeters ?? challengeResult.challenge.gpsDistanceMeters ?? null;
+    const resolvedGpsVerified = Boolean(geo.verified);
+    const resolvedUltrasonicVerified = Boolean(challengeResult.challenge.ultrasonicVerified);
+    const resolvedUltrasonicConfidence =
+      challengeResult.challenge.ultrasonicConfidence ?? null;
 
     if (!settings.mlVerificationEnabled) {
       // Testing / Manual Photo Gallery Mode:
@@ -858,6 +913,10 @@ router.post('/attendance/submit', async (req, res, next) => {
           submissionMethod: 'mobile_photo_review',
           qrValid: true,
           deviceSignatureValid: true,
+          gpsVerified: resolvedGpsVerified,
+          gpsDistanceMeters: resolvedGpsDistance,
+          ultrasonicVerified: resolvedUltrasonicVerified,
+          ultrasonicConfidence: resolvedUltrasonicConfidence,
           faceMatched: null,
           faceConfidence: null,
           environmentMatched: null,
@@ -914,6 +973,10 @@ router.post('/attendance/submit', async (req, res, next) => {
           signals: {
             qrValid: record.qrValid,
             deviceSignatureValid: record.deviceSignatureValid,
+            gpsVerified: record.gpsVerified,
+            gpsDistanceMeters: record.gpsDistanceMeters,
+            ultrasonicVerified: record.ultrasonicVerified,
+            ultrasonicConfidence: record.ultrasonicConfidence,
             faceMatched: record.faceMatched,
             faceConfidence: record.faceConfidence,
             environmentMatched: record.environmentMatched,
@@ -946,13 +1009,7 @@ router.post('/attendance/submit', async (req, res, next) => {
     }
 
     // 7. Check if classroom reference dataset exists
-    let hasClassroomReference = false;
-    if (session.classroomId) {
-      const classroom = await db.query.classrooms.findFirst({
-        where: eq(classrooms.id, session.classroomId),
-      });
-      hasClassroomReference = Boolean(classroom?.mlProfileReady);
-    }
+    const hasClassroomReference = Boolean(classroomRow?.mlProfileReady);
 
     const referenceEmbedding = JSON.parse(
       decryptAESGCM(
@@ -1010,6 +1067,10 @@ router.post('/attendance/submit', async (req, res, next) => {
         submissionMethod: 'mobile_biometric',
         qrValid: true,
         deviceSignatureValid: true,
+        gpsVerified: resolvedGpsVerified,
+        gpsDistanceMeters: resolvedGpsDistance,
+        ultrasonicVerified: resolvedUltrasonicVerified,
+        ultrasonicConfidence: resolvedUltrasonicConfidence,
         faceMatched: Boolean(mlResult.face?.matched),
         faceConfidence: mlResult.face?.confidence ?? null,
         environmentMatched: hasClassroomReference ? Boolean(mlResult.environment?.matched) : null,
@@ -1072,6 +1133,10 @@ router.post('/attendance/submit', async (req, res, next) => {
         signals: {
           qrValid: record.qrValid,
           deviceSignatureValid: record.deviceSignatureValid,
+          gpsVerified: record.gpsVerified,
+          gpsDistanceMeters: record.gpsDistanceMeters,
+          ultrasonicVerified: record.ultrasonicVerified,
+          ultrasonicConfidence: record.ultrasonicConfidence,
           faceMatched: record.faceMatched,
           faceConfidence: record.faceConfidence,
           environmentMatched: record.environmentMatched,

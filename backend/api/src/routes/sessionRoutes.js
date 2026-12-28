@@ -28,6 +28,8 @@ import {
 import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
 import { verifyAppToken } from '../services/cryptoService.js';
 import { getSystemSettings } from '../services/systemSettingsService.js';
+import { evaluateGeofence } from '../services/geofenceService.js';
+import { generateUltrasonicFrame, verifyUltrasonicCode } from '../services/ultrasonicService.js';
 import {
   getOrRotateSessionKey,
   issueAttendanceChallenge,
@@ -143,10 +145,11 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
       })
       .returning();
 
-    // Prime the initial rotating cryptographic key & current 1-second QR frame
+    // Prime the initial rotating cryptographic key, 1s QR frame, & 3s ultrasonic frame
     const keyInfo = await getOrRotateSessionKey(created.id, created.keyRotationSeconds);
     const fullSession = await loadAndRefreshSession(eq(attendanceSessions.id, created.id));
     const qrFrame = generateRotatingQrFrame(fullSession.id, fullSession.sessionPublicCode);
+    const ultrasonicFrame = generateUltrasonicFrame(fullSession.id);
 
     await logAudit({
       actorId: req.user.id,
@@ -165,6 +168,12 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
     res.status(201).json({
       session: fullSession,
       qrPayload: qrFrame.qrPayload,
+      ultrasonic: {
+        packetDigits: ultrasonicFrame.packetDigits,
+        freqs: ultrasonicFrame.freqs,
+        slot: ultrasonicFrame.slot,
+        slotMs: ultrasonicFrame.slotMs,
+      },
       keyRotation: {
         epoch: keyInfo.epoch,
         secondsUntilRotation: keyInfo.secondsUntilRotation,
@@ -200,6 +209,8 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
       session.status === 'active'
         ? generateRotatingQrFrame(session.id, session.sessionPublicCode)
         : null;
+    const ultrasonicFrame =
+      session.status === 'active' ? generateUltrasonicFrame(session.id) : null;
 
     const [submissionStats] = await db
       .select({ count: sql`count(*)::int` })
@@ -223,6 +234,14 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
         durationSeconds: session.durationSeconds,
       },
       qrPayload: qrFrame ? qrFrame.qrPayload : null,
+      ultrasonic: ultrasonicFrame
+        ? {
+            packetDigits: ultrasonicFrame.packetDigits,
+            freqs: ultrasonicFrame.freqs,
+            slot: ultrasonicFrame.slot,
+            slotMs: ultrasonicFrame.slotMs,
+          }
+        : null,
       keyRotation: keyInfo
         ? {
             epoch: keyInfo.epoch,
@@ -290,6 +309,8 @@ router.get('/:code/qr-stream', async (req, res) => {
         current.status === 'active'
           ? generateRotatingQrFrame(current.id, current.sessionPublicCode, nowMs)
           : null;
+      const ultrasonicFrame =
+        current.status === 'active' ? generateUltrasonicFrame(current.id, nowMs) : null;
       const [stats] = await db
         .select({ count: sql`count(*)::int` })
         .from(attendanceRecords)
@@ -301,6 +322,14 @@ router.get('/:code/qr-stream', async (req, res) => {
           status: current.status,
           remainingSeconds,
           qrPayload: qrFrame?.qrPayload ?? null,
+          ultrasonic: ultrasonicFrame
+            ? {
+                packetDigits: ultrasonicFrame.packetDigits,
+                freqs: ultrasonicFrame.freqs,
+                slot: ultrasonicFrame.slot,
+                slotMs: ultrasonicFrame.slotMs,
+              }
+            : null,
           keyEpoch: keyInfo?.epoch ?? null,
           secondsUntilRotation: keyInfo?.secondsUntilRotation ?? 0,
           submissionsCount: stats?.count ?? 0,
@@ -388,6 +417,18 @@ router.post(
           deviceId: z.string().uuid(),
           qrToken: z.string().min(8).max(64),
           deviceFingerprint: z.string().min(4).max(200).optional(),
+          location: z
+            .object({
+              latitude: z.number().min(-90).max(90),
+              longitude: z.number().min(-180).max(180),
+              accuracyMeters: z.number().min(0).max(5000).optional().default(50),
+              isMocked: z.boolean().optional().default(false),
+              capturedAt: z.number().int(),
+            })
+            .optional()
+            .nullable(),
+          ultrasonicToken: z.string().max(16).optional().nullable(),
+          ultrasonicConfidence: z.number().min(0).max(100).optional().nullable(),
           deviceIntegrity: z
             .object({
               isPhysicalDevice: z.boolean(),
@@ -460,6 +501,55 @@ router.post(
         });
       }
 
+      // Mandatory GPS geofence & mock-location enforcement (blocks off-campus video-call proxies)
+      const classroomRow = session.classroomId
+        ? await db.query.classrooms.findFirst({ where: eq(classrooms.id, session.classroomId) })
+        : null;
+      const geo = evaluateGeofence({
+        location: body.location,
+        classroom: classroomRow,
+        settings,
+      });
+      if (!geo.ok) {
+        if (geo.code === 'MOCK_LOCATION_DETECTED' || geo.code === 'OUTSIDE_CAMPUS_GEOFENCE') {
+          await recordFailedVerificationAttempt(session.id, req.user.id);
+          await logAudit({
+            actorId: req.user.id,
+            actorRole: 'student',
+            action: `ATTENDANCE_${geo.code}`,
+            entityType: 'attendance_session',
+            entityId: session.id,
+            metadata: { distanceMeters: geo.distanceMeters ?? null, code: geo.code },
+            req,
+          });
+        }
+        return res.status(geo.httpStatus).json({
+          error: geo.error,
+          code: geo.code,
+          distanceMeters: geo.distanceMeters ?? null,
+        });
+      }
+
+      // Near-Ultrasonic 18.2–19.6 kHz acoustic proximity verification (cannot cross video call codecs)
+      const audioCheck = verifyUltrasonicCode(session.id, body.ultrasonicToken);
+      if (settings.ultrasonicRequired && !audioCheck.valid) {
+        await recordFailedVerificationAttempt(session.id, req.user.id);
+        await logAudit({
+          actorId: req.user.id,
+          actorRole: 'student',
+          action: 'ATTENDANCE_ULTRASONIC_FAILED',
+          entityType: 'attendance_session',
+          entityId: session.id,
+          metadata: { reason: audioCheck.reason },
+          req,
+        });
+        return res.status(401).json({
+          error:
+            'Classroom near-ultrasonic audio verification failed. Ensure your phone mic is unblocked and you are inside the classroom.',
+          code: 'ULTRASONIC_FAILED',
+        });
+      }
+
       const device = await db.query.devices.findFirst({
         where: and(
           eq(devices.id, body.deviceId),
@@ -497,6 +587,10 @@ router.post(
         studentId: req.user.id,
         deviceId: device.id,
         rotationSeconds: session.keyRotationSeconds,
+        gpsVerified: Boolean(geo.verified),
+        gpsDistanceMeters: geo.distanceMeters ?? null,
+        ultrasonicVerified: Boolean(audioCheck.valid),
+        ultrasonicConfidence: audioCheck.valid ? Number(body.ultrasonicConfidence ?? 1) : null,
       });
 
       res.json({

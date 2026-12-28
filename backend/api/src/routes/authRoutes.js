@@ -214,6 +214,10 @@ router.get('/config', async (_req, res, next) => {
       allowOpenTestRoles: env.ALLOW_OPEN_TEST_ROLES,
       mlVerificationEnabled: settings.mlVerificationEnabled,
       mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+      geofenceRequired: settings.geofenceRequired,
+      ultrasonicRequired: settings.ultrasonicRequired,
+      campusConfigured:
+        settings.campusLatitude !== null && settings.campusLongitude !== null,
       allowedDomains: {
         student: 'pwioi.com',
         teacher: 'pw.live',
@@ -560,6 +564,10 @@ router.get('/me', authenticate, async (req, res, next) => {
       settings: {
         mlVerificationEnabled: settings.mlVerificationEnabled,
         mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+        geofenceRequired: settings.geofenceRequired,
+        ultrasonicRequired: settings.ultrasonicRequired,
+        campusConfigured:
+          settings.campusLatitude !== null && settings.campusLongitude !== null,
       },
       activeDevice: activeDevice
         ? {

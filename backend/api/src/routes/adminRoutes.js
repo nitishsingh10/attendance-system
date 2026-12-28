@@ -536,6 +536,9 @@ router.post('/classrooms', async (req, res, next) => {
         building: z.string().max(80).optional().nullable(),
         floor: z.string().max(30).optional().nullable(),
         capacity: z.coerce.number().int().positive().optional().nullable(),
+        latitude: z.coerce.number().min(-90).max(90).optional().nullable(),
+        longitude: z.coerce.number().min(-180).max(180).optional().nullable(),
+        geofenceRadiusMeters: z.coerce.number().int().min(30).max(3000).optional(),
       })
       .parse(req.body);
 
@@ -545,6 +548,52 @@ router.post('/classrooms', async (req, res, next) => {
       .returning();
 
     res.status(201).json({ classroom: created });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/classrooms/:id/geofence', async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const body = z
+      .object({
+        latitude: z.number().min(-90).max(90).nullable(),
+        longitude: z.number().min(-180).max(180).nullable(),
+        geofenceRadiusMeters: z.number().int().min(30).max(3000).optional(),
+      })
+      .parse(req.body);
+
+    const [updated] = await db
+      .update(classrooms)
+      .set({
+        latitude: body.latitude,
+        longitude: body.longitude,
+        ...(body.geofenceRadiusMeters !== undefined
+          ? { geofenceRadiusMeters: body.geofenceRadiusMeters }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(classrooms.id, id))
+      .returning();
+
+    if (!updated) return res.status(404).json({ error: 'Classroom not found' });
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_UPDATED_CLASSROOM_GEOFENCE',
+      entityType: 'classroom',
+      entityId: id,
+      metadata: {
+        latitude: updated.latitude,
+        longitude: updated.longitude,
+        geofenceRadiusMeters: updated.geofenceRadiusMeters,
+      },
+      req,
+    });
+
+    res.json({ classroom: updated });
   } catch (err) {
     next(err);
   }
@@ -863,6 +912,11 @@ router.patch('/ml-settings', async (req, res, next) => {
       .object({
         mlVerificationEnabled: z.boolean().optional(),
         mlSelfTrainingEnabled: z.boolean().optional(),
+        geofenceRequired: z.boolean().optional(),
+        ultrasonicRequired: z.boolean().optional(),
+        campusLatitude: z.number().min(-90).max(90).nullable().optional(),
+        campusLongitude: z.number().min(-180).max(180).nullable().optional(),
+        campusRadiusMeters: z.number().int().min(50).max(5000).optional(),
         faceStrongThreshold: z.number().min(0.25).max(0.75).optional(),
         faceBorderlineThreshold: z.number().min(0.15).max(0.65).optional(),
         faceHardMismatchThreshold: z.number().min(0.05).max(0.45).optional(),
@@ -882,6 +936,9 @@ router.patch('/ml-settings', async (req, res, next) => {
       metadata: {
         mlVerificationEnabled: updated.mlVerificationEnabled,
         mlSelfTrainingEnabled: updated.mlSelfTrainingEnabled,
+        geofenceRequired: updated.geofenceRequired,
+        ultrasonicRequired: updated.ultrasonicRequired,
+        campusRadiusMeters: updated.campusRadiusMeters,
       },
       req,
     });
