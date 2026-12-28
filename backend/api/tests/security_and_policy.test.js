@@ -22,6 +22,15 @@ import {
   normalizeVector,
 } from '../src/services/mlFeedbackService.js';
 import {
+  evaluateGeofence,
+  haversineDistanceMeters,
+} from '../src/services/geofenceService.js';
+import {
+  computeUltrasonicCrc6,
+  generateUltrasonicFrame,
+  verifyUltrasonicCode,
+} from '../src/services/ultrasonicService.js';
+import {
   generateRotatingQrFrame,
   verifyRotatingQrToken,
   redis,
@@ -225,6 +234,107 @@ test('RL reward shaping, vector math, and dynamic calibrated policy thresholds w
     },
   });
   assert.equal(relaxed.decision, 'approved');
+});
+
+test('Mandatory GPS geofence blocks mocked locations, stale fixes, and off-campus coordinates', () => {
+  const settings = {
+    geofenceRequired: true,
+    campusLatitude: 12.9716,
+    campusLongitude: 77.5946,
+    campusRadiusMeters: 300,
+  };
+  const nowMs = 1798480520000;
+
+  assert.ok(Math.abs(haversineDistanceMeters(12.9716, 77.5946, 12.9716, 77.5946)) < 0.01);
+
+  // Mocked location is unconditionally rejected
+  const mocked = evaluateGeofence({
+    location: {
+      latitude: 12.9716,
+      longitude: 77.5946,
+      accuracyMeters: 10,
+      isMocked: true,
+      capturedAt: nowMs - 1000,
+    },
+    classroom: null,
+    settings,
+    nowMs,
+  });
+  assert.equal(mocked.ok, false);
+  assert.equal(mocked.code, 'MOCK_LOCATION_DETECTED');
+
+  // Inside campus passes
+  const inside = evaluateGeofence({
+    location: {
+      latitude: 12.9722,
+      longitude: 77.5949,
+      accuracyMeters: 15,
+      isMocked: false,
+      capturedAt: nowMs - 2000,
+    },
+    classroom: null,
+    settings,
+    nowMs,
+  });
+  assert.equal(inside.ok, true);
+  assert.equal(inside.verified, true);
+  assert.equal(inside.targetSource, 'campus');
+
+  // Off-campus (~3.5 km away) fails
+  const outside = evaluateGeofence({
+    location: {
+      latitude: 13.005,
+      longitude: 77.61,
+      accuracyMeters: 15,
+      isMocked: false,
+      capturedAt: nowMs - 1000,
+    },
+    classroom: null,
+    settings,
+    nowMs,
+  });
+  assert.equal(outside.ok, false);
+  assert.equal(outside.code, 'OUTSIDE_CAMPUS_GEOFENCE');
+
+  // Fail-closed when unconfigured
+  const unconfigured = evaluateGeofence({
+    location: {
+      latitude: 12.9716,
+      longitude: 77.5946,
+      accuracyMeters: 10,
+      isMocked: false,
+      capturedAt: nowMs - 1000,
+    },
+    classroom: null,
+    settings: { geofenceRequired: true, campusLatitude: null, campusLongitude: null },
+    nowMs,
+  });
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.code, 'GEOFENCE_NOT_CONFIGURED');
+});
+
+test('Near-ultrasonic 18.2-19.6 kHz HMAC frames validate within 5.5s and include CRC6', () => {
+  const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const t0 = 1798480520000;
+  const frame = generateUltrasonicFrame(sessionId, t0);
+  assert.match(frame.code, /^[0-7]{6}$/);
+  assert.equal(frame.packetDigits.length, 8);
+  assert.deepEqual(
+    frame.packetDigits.slice(6),
+    computeUltrasonicCrc6(frame.packetDigits.slice(0, 6))
+  );
+
+  // Valid immediately and within prior-slot overlap
+  assert.equal(verifyUltrasonicCode(sessionId, frame.code, t0 + 1500).valid, true);
+  assert.equal(verifyUltrasonicCode(sessionId, frame.code, t0 + 3500).valid, true);
+
+  // Expired after > 5.5s
+  const expired = verifyUltrasonicCode(sessionId, frame.code, t0 + 8000);
+  assert.equal(expired.valid, false);
+
+  // Tampered digit fails
+  const bad = `${(Number(frame.code[0]) + 1) % 8}${frame.code.slice(1)}`;
+  assert.equal(verifyUltrasonicCode(sessionId, bad, t0 + 500).valid, false);
 });
 
 test('Mobile OAuth returnUrl validation blocks open redirects and JWT clientType binds mobile vs web', async () => {

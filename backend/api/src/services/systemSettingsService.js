@@ -11,6 +11,11 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   id: 'global',
   mlVerificationEnabled: false,
   mlSelfTrainingEnabled: false,
+  geofenceRequired: true,
+  ultrasonicRequired: true,
+  campusLatitude: null,
+  campusLongitude: null,
+  campusRadiusMeters: 400,
   faceStrongThreshold: 0.44,
   faceBorderlineThreshold: 0.34,
   faceHardMismatchThreshold: 0.20,
@@ -63,6 +68,21 @@ export async function updateSystemSettings(patch, adminUserId) {
     .set({
       mlVerificationEnabled: nextVerification,
       mlSelfTrainingEnabled: nextSelfTraining,
+      ...(patch.geofenceRequired !== undefined
+        ? { geofenceRequired: Boolean(patch.geofenceRequired) }
+        : {}),
+      ...(patch.ultrasonicRequired !== undefined
+        ? { ultrasonicRequired: Boolean(patch.ultrasonicRequired) }
+        : {}),
+      ...(patch.campusLatitude !== undefined
+        ? { campusLatitude: patch.campusLatitude }
+        : {}),
+      ...(patch.campusLongitude !== undefined
+        ? { campusLongitude: patch.campusLongitude }
+        : {}),
+      ...(patch.campusRadiusMeters !== undefined
+        ? { campusRadiusMeters: patch.campusRadiusMeters }
+        : {}),
       ...(patch.faceStrongThreshold !== undefined
         ? { faceStrongThreshold: patch.faceStrongThreshold }
         : {}),
