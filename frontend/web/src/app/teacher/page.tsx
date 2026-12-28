@@ -18,6 +18,7 @@ import { useAuth } from '@/context/AuthContext';
 import { AppShell } from '@/components/AppShell';
 import { LiveQrProjector, ActiveSessionMeta } from '@/components/LiveQrProjector';
 import { AttendanceStatusPill } from '@/components/AttendanceStatusPill';
+import { UltrasonicPayload } from '@/lib/ultrasonicBeacon';
 
 interface TeacherSubject {
   id: string;
@@ -138,6 +139,7 @@ export default function TeacherDashboardPage() {
   const [projectorData, setProjectorData] = useState<{
     session: ActiveSessionMeta;
     qrPayload: string;
+    ultrasonic?: UltrasonicPayload | null;
   } | null>(null);
 
   // Roster modal for alternative/manual fallback attendance
@@ -248,7 +250,11 @@ export default function TeacherDashboardPage() {
     setError(null);
     setBusy(true);
     try {
-      const res = await apiFetch<{ session: ActiveSessionMeta; qrPayload: string }>(
+      const res = await apiFetch<{
+        session: ActiveSessionMeta;
+        qrPayload: string;
+        ultrasonic?: UltrasonicPayload | null;
+      }>(
         '/api/v1/sessions',
         {
           method: 'POST',
@@ -263,6 +269,7 @@ export default function TeacherDashboardPage() {
       setProjectorData({
         session: { ...res.session, remainingSeconds: res.session.durationSeconds },
         qrPayload: res.qrPayload,
+        ultrasonic: res.ultrasonic || null,
       });
       await loadAll();
     } catch (err) {
@@ -275,10 +282,18 @@ export default function TeacherDashboardPage() {
   const openExistingQr = async (sessionPublicCode: string) => {
     setError(null);
     try {
-      const res = await apiFetch<{ session: ActiveSessionMeta; qrPayload: string }>(
+      const res = await apiFetch<{
+        session: ActiveSessionMeta;
+        qrPayload: string;
+        ultrasonic?: UltrasonicPayload | null;
+      }>(
         `/api/v1/sessions/${encodeURIComponent(sessionPublicCode)}/qr-state`
       );
-      setProjectorData({ session: res.session, qrPayload: res.qrPayload });
+      setProjectorData({
+        session: res.session,
+        qrPayload: res.qrPayload,
+        ultrasonic: res.ultrasonic || null,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load QR state');
     }
@@ -936,6 +951,7 @@ export default function TeacherDashboardPage() {
         <LiveQrProjector
           session={projectorData.session}
           qrPayload={projectorData.qrPayload}
+          initialUltrasonic={projectorData.ultrasonic || null}
           onEndSession={endSession}
           onSessionEnded={loadAll}
           onReviewPhotos={(meta) => {

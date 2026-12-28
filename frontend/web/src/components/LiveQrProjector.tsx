@@ -2,8 +2,9 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { Camera, CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, Clock, Volume2, XCircle } from 'lucide-react';
 import { API_BASE_URL, getStoredToken } from '@/lib/api';
+import { UltrasonicBeaconPlayer, UltrasonicPayload } from '@/lib/ultrasonicBeacon';
 
 export interface ActiveSessionMeta {
   id: string;
@@ -28,6 +29,7 @@ export interface ActiveSessionMeta {
 export function LiveQrProjector({
   session,
   qrPayload,
+  initialUltrasonic = null,
   onEndSession,
   onSessionEnded,
   onReviewPhotos,
@@ -35,15 +37,18 @@ export function LiveQrProjector({
 }: {
   session: ActiveSessionMeta;
   qrPayload: string;
+  initialUltrasonic?: UltrasonicPayload | null;
   onEndSession: (sessionId: string) => Promise<void>;
   onSessionEnded?: () => void;
   onReviewPhotos?: (session: ActiveSessionMeta) => void;
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const beaconRef = useRef<UltrasonicBeaconPlayer | null>(null);
   const [activePayload, setActivePayload] = useState<string>(qrPayload);
   const [remainingSeconds, setRemainingSeconds] = useState<number>(session.remainingSeconds);
   const [status, setStatus] = useState<string>(session.status);
+  const [audioStatus, setAudioStatus] = useState<'running' | 'suspended' | 'unsupported'>('running');
 
   const isEnded = status !== 'active' || remainingSeconds <= 0;
 
@@ -57,6 +62,33 @@ export function LiveQrProjector({
       color: { dark: '#0F172A', light: '#FFFFFF' },
     }).catch(() => null);
   }, [activePayload, isEnded]);
+
+  // Transmit rotating 18.2–19.6 kHz near-ultrasonic beacon while session is active
+  useEffect(() => {
+    if (isEnded) {
+      beaconRef.current?.stop();
+      beaconRef.current = null;
+      return;
+    }
+    const player = new UltrasonicBeaconPlayer();
+    beaconRef.current = player;
+    if (initialUltrasonic) {
+      player.setPayload(initialUltrasonic);
+    }
+    player.start().then((st) => setAudioStatus(st));
+    return () => {
+      player.stop();
+      if (beaconRef.current === player) {
+        beaconRef.current = null;
+      }
+    };
+  }, [isEnded]);
+
+  useEffect(() => {
+    if (initialUltrasonic && beaconRef.current) {
+      beaconRef.current.setPayload(initialUltrasonic);
+    }
+  }, [initialUltrasonic]);
 
   // Local 1s countdown fallback so timer stays smooth
   useEffect(() => {
@@ -114,6 +146,9 @@ export function LiveQrProjector({
               setStatus(data.status);
               if (data.qrPayload) {
                 setActivePayload(data.qrPayload);
+              }
+              if (data.ultrasonic && beaconRef.current) {
+                beaconRef.current.setPayload(data.ultrasonic);
               }
               if (data.status !== 'active' || data.remainingSeconds <= 0) {
                 setStatus('ended');
@@ -177,8 +212,8 @@ export function LiveQrProjector({
           )}
         </div>
 
-        {/* Countdown Timer Only */}
-        <div className="mt-6 flex items-center justify-center">
+        {/* Countdown Timer & Compact Audio Beacon Indicator */}
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <div
             className={`flex items-center gap-2 rounded-xl px-6 py-3 text-white ${
               isEnded ? 'bg-slate-700' : 'bg-slate-900'
@@ -189,6 +224,22 @@ export function LiveQrProjector({
               {isEnded ? 'ATTENDANCE ENDED' : formattedTimer}
             </span>
           </div>
+          {!isEnded && audioStatus === 'suspended' && (
+            <button
+              type="button"
+              onClick={() => beaconRef.current?.start().then((st) => setAudioStatus(st))}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-3 text-xs font-semibold text-white hover:bg-amber-700"
+            >
+              <Volume2 className="h-4 w-4" />
+              Enable Audio Beacon
+            </button>
+          )}
+          {!isEnded && audioStatus === 'running' && (
+            <span className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-700">
+              <Volume2 className="h-4 w-4" />
+              Ultrasonic ON
+            </span>
+          )}
         </div>
 
         <div className="mt-8 flex items-center justify-center gap-3">

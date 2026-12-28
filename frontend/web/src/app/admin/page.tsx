@@ -8,12 +8,14 @@ import {
   Building2,
   ClipboardList,
   LayoutDashboard,
+  MapPin,
   RotateCcw,
   Sliders,
   Smartphone,
   Trash2,
   Upload,
   UserPlus,
+  Volume2,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
@@ -65,6 +67,9 @@ interface ClassroomRow {
   code: string;
   name: string;
   building: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  geofenceRadiusMeters: number;
   referencePhotoCount: number;
   mlProfileReady: boolean;
 }
@@ -90,6 +95,11 @@ interface AuditLogRow {
 interface MlSettings {
   mlVerificationEnabled: boolean;
   mlSelfTrainingEnabled: boolean;
+  geofenceRequired: boolean;
+  ultrasonicRequired: boolean;
+  campusLatitude: number | null;
+  campusLongitude: number | null;
+  campusRadiusMeters: number;
   faceStrongThreshold: number;
   faceBorderlineThreshold: number;
   faceHardMismatchThreshold: number;
@@ -175,9 +185,16 @@ export default function AdminDashboardPage() {
   const [cCode, setCCode] = useState('');
   const [cName, setCName] = useState('');
   const [cBuilding, setCBuilding] = useState('');
+  const [cLat, setCLat] = useState('');
+  const [cLng, setCLng] = useState('');
+  const [cRadius, setCRadius] = useState('150');
   const [refClassroomId, setRefClassroomId] = useState('');
   const [refAngle, setRefAngle] = useState('front-center');
   const [refLighting, setRefLighting] = useState('daylight');
+
+  const [campusLatInput, setCampusLatInput] = useState('');
+  const [campusLngInput, setCampusLngInput] = useState('');
+  const [campusRadiusInput, setCampusRadiusInput] = useState('400');
 
   const loadData = useCallback(async () => {
     try {
@@ -207,6 +224,13 @@ export default function AdminDashboardPage() {
       setMlSettings(mlRes.settings);
       setMlStats(mlRes.stats);
       setMlEvents(mlRes.recentEvents);
+      if (mlRes.settings.campusLatitude !== null) {
+        setCampusLatInput(String(mlRes.settings.campusLatitude));
+      }
+      if (mlRes.settings.campusLongitude !== null) {
+        setCampusLngInput(String(mlRes.settings.campusLongitude));
+      }
+      setCampusRadiusInput(String(mlRes.settings.campusRadiusMeters ?? 400));
 
       if (bRes.batches[0] && !mapBatchId) setMapBatchId(bRes.batches[0].id);
       if (sRes.subjects[0] && !mapSubjectId) setMapSubjectId(sRes.subjects[0].id);
@@ -361,11 +385,21 @@ export default function AdminDashboardPage() {
     try {
       await apiFetch('/api/v1/admin/classrooms', {
         method: 'POST',
-        body: JSON.stringify({ code: cCode, name: cName, building: cBuilding || null }),
+        body: JSON.stringify({
+          code: cCode,
+          name: cName,
+          building: cBuilding || null,
+          latitude: cLat.trim() ? Number(cLat) : null,
+          longitude: cLng.trim() ? Number(cLng) : null,
+          geofenceRadiusMeters: cRadius.trim() ? Number(cRadius) : 150,
+        }),
       });
       setCCode('');
       setCName('');
       setCBuilding('');
+      setCLat('');
+      setCLng('');
+      setCRadius('150');
       setNotice('Classroom created.');
       await loadData();
     } catch (err) {
@@ -416,7 +450,13 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const toggleMlSetting = async (key: 'mlVerificationEnabled' | 'mlSelfTrainingEnabled') => {
+  const toggleMlSetting = async (
+    key:
+      | 'mlVerificationEnabled'
+      | 'mlSelfTrainingEnabled'
+      | 'geofenceRequired'
+      | 'ultrasonicRequired'
+  ) => {
     if (!mlSettings) return;
     setError(null);
     setNotice(null);
@@ -434,16 +474,84 @@ export default function AdminDashboardPage() {
             ? 'Live ML Verification enabled. Students now require facial biometric verification.'
             : 'ML Verification disabled. Running in Manual Photo Gallery review mode.'
         );
-      } else {
+      } else if (key === 'mlSelfTrainingEnabled') {
         setNotice(
           res.settings.mlSelfTrainingEnabled
             ? 'RL Self-Training enabled. Faculty review decisions will adapt templates & thresholds.'
             : 'RL Self-Training paused. Faculty decisions will not modify ML models.'
         );
+      } else if (key === 'geofenceRequired') {
+        setNotice(
+          res.settings.geofenceRequired
+            ? 'Campus GPS Geofence enforcement enabled.'
+            : 'Campus GPS Geofence check relaxed (mocked GPS locations remain blocked).'
+        );
+      } else {
+        setNotice(
+          res.settings.ultrasonicRequired
+            ? 'Near-Ultrasonic 18.2–19.6 kHz Acoustic Challenge enabled.'
+            : 'Near-Ultrasonic Acoustic Challenge paused.'
+        );
       }
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update ML settings');
+      setError(err instanceof Error ? err.message : 'Failed to update settings');
+    } finally {
+      setMlBusy(false);
+    }
+  };
+
+  const fillMyGps = (target: 'campus' | 'classroom') => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setError('Geolocation is not supported in this browser.');
+      return;
+    }
+    setError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const latStr = pos.coords.latitude.toFixed(6);
+        const lngStr = pos.coords.longitude.toFixed(6);
+        if (target === 'campus') {
+          setCampusLatInput(latStr);
+          setCampusLngInput(lngStr);
+        } else {
+          setCLat(latStr);
+          setCLng(lngStr);
+        }
+        setNotice(`Captured current GPS coordinates (${latStr}, ${lngStr}).`);
+      },
+      (err) => {
+        setError(`Could not read browser GPS: ${err.message}`);
+      },
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
+  const saveCampusGeofence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setMlBusy(true);
+    try {
+      const lat = Number(campusLatInput);
+      const lng = Number(campusLngInput);
+      const radius = Number(campusRadiusInput);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        throw new Error('Enter valid numeric latitude and longitude coordinates.');
+      }
+      const res = await apiFetch<{ settings: MlSettings }>('/api/v1/admin/ml-settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          campusLatitude: lat,
+          campusLongitude: lng,
+          campusRadiusMeters: Number.isFinite(radius) ? Math.round(radius) : 400,
+        }),
+      });
+      setMlSettings(res.settings);
+      setNotice(`Campus GPS geofence saved (${lat.toFixed(5)}, ${lng.toFixed(5)}, ${res.settings.campusRadiusMeters}m radius).`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save campus geofence');
     } finally {
       setMlBusy(false);
     }
@@ -912,6 +1020,40 @@ export default function AdminDashboardPage() {
               onChange={(e) => setCBuilding(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                type="number"
+                step="any"
+                placeholder="Lat (opt)"
+                value={cLat}
+                onChange={(e) => setCLat(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+              <input
+                type="number"
+                step="any"
+                placeholder="Lng (opt)"
+                value={cLng}
+                onChange={(e) => setCLng(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+              <input
+                type="number"
+                min={30}
+                max={3000}
+                placeholder="Radius (m)"
+                value={cRadius}
+                onChange={(e) => setCRadius(e.target.value)}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => fillMyGps('classroom')}
+              className="w-full rounded-lg border border-slate-300 bg-slate-50 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+            >
+              Fill My Current GPS for Room
+            </button>
             <button
               type="submit"
               className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
@@ -971,9 +1113,152 @@ export default function AdminDashboardPage() {
         </div>
       )}
 
-      {/* TAB 5: ML & RL Self-Training Controls */}
+      {/* TAB 5: ML, Anti-Proxy & RL Self-Training Controls */}
       {tab === 'ml_training' && (
         <div className="space-y-6">
+          {/* Anti-Proxy Physical Verification Section (GPS Geofence + Ultrasonic 18.2–19.6 kHz) */}
+          <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Anti-Video-Call Proxy Enforcement (GPS + Ultrasonic)
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  Stops off-campus and remote video-call proxy attempts using physical room acoustics
+                  and mock-resistant GPS geofencing.
+                </p>
+              </div>
+              {mlSettings?.geofenceRequired &&
+                (mlSettings.campusLatitude === null || mlSettings.campusLongitude === null) && (
+                  <span className="rounded-md bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-700">
+                    Campus GPS Coordinates Required
+                  </span>
+                )}
+            </div>
+
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-100 bg-slate-50 p-4">
+                <div>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <Volume2 className="h-4 w-4 text-blue-700" />
+                    Near-Ultrasonic Challenge (18.2–19.6 kHz)
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Projector transmits rotating 3s HMAC tones stripped by Zoom/Meet/WhatsApp audio
+                    codecs.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={mlBusy || !mlSettings}
+                  onClick={() => toggleMlSetting('ultrasonicRequired')}
+                  aria-label="Toggle Ultrasonic Challenge"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                    mlSettings?.ultrasonicRequired ? 'bg-emerald-600' : 'bg-slate-300'
+                  } disabled:opacity-50`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      mlSettings?.ultrasonicRequired ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-100 bg-slate-50 p-4">
+                <div>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <MapPin className="h-4 w-4 text-blue-700" />
+                    Mandatory Campus GPS Geofence
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Rejects mocked GPS fixes and blocks submissions outside the campus or classroom
+                    radius.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={mlBusy || !mlSettings}
+                  onClick={() => toggleMlSetting('geofenceRequired')}
+                  aria-label="Toggle Campus Geofence"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                    mlSettings?.geofenceRequired ? 'bg-emerald-600' : 'bg-slate-300'
+                  } disabled:opacity-50`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      mlSettings?.geofenceRequired ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <form
+              onSubmit={saveCampusGeofence}
+              className="grid gap-3 border-t border-slate-100 pt-4 sm:grid-cols-4 sm:items-end"
+            >
+              <div>
+                <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                  Campus Latitude
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  placeholder="12.971600"
+                  value={campusLatInput}
+                  onChange={(e) => setCampusLatInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                  Campus Longitude
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  required
+                  placeholder="77.594600"
+                  value={campusLngInput}
+                  onChange={(e) => setCampusLngInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                  Radius (meters)
+                </label>
+                <input
+                  type="number"
+                  min={50}
+                  max={5000}
+                  required
+                  value={campusRadiusInput}
+                  onChange={(e) => setCampusRadiusInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => fillMyGps('campus')}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Use My GPS
+                </button>
+                <button
+                  type="submit"
+                  disabled={mlBusy}
+                  className="flex-1 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  Save Geofence
+                </button>
+              </div>
+            </form>
+          </div>
+
           {/* Runtime Mode Switches */}
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="rounded-xl border border-slate-200 bg-white p-6">
