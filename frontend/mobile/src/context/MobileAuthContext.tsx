@@ -35,6 +35,9 @@ export interface MobileActiveDevice {
 export interface MobileMlSettings {
   mlVerificationEnabled: boolean;
   mlSelfTrainingEnabled: boolean;
+  geofenceRequired: boolean;
+  ultrasonicRequired: boolean;
+  campusConfigured: boolean;
 }
 
 interface MobileAuthContextValue {
@@ -60,6 +63,9 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   const [mlSettings, setMlSettings] = useState<MobileMlSettings>({
     mlVerificationEnabled: false,
     mlSelfTrainingEnabled: false,
+    geofenceRequired: true,
+    ultrasonicRequired: true,
+    campusConfigured: false,
   });
   const [localDeviceId, setLocalDeviceId] = useState<string | null>(null);
   const [deviceBoundHere, setDeviceBoundHere] = useState<boolean>(false);
@@ -94,6 +100,9 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
         res.settings || {
           mlVerificationEnabled: false,
           mlSelfTrainingEnabled: false,
+          geofenceRequired: true,
+          ultrasonicRequired: true,
+          campusConfigured: false,
         }
       );
 
@@ -158,7 +167,13 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
     setUser(null);
     setProfile(null);
     setActiveDevice(null);
-    setMlSettings({ mlVerificationEnabled: false, mlSelfTrainingEnabled: false });
+    setMlSettings({
+      mlVerificationEnabled: false,
+      mlSelfTrainingEnabled: false,
+      geofenceRequired: true,
+      ultrasonicRequired: true,
+      campusConfigured: false,
+    });
     setDeviceBoundHere(false);
   };
 

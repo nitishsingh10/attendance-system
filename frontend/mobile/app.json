@@ -10,14 +10,18 @@
       "supportsTablet": false,
       "bundleIdentifier": "com.pwioi.attendance",
       "infoPlist": {
-        "NSCameraUsageDescription": "Camera access is required to scan classroom attendance QR codes and perform live facial and classroom verification."
+        "NSCameraUsageDescription": "Camera access is required to scan classroom attendance QR codes and perform live facial and classroom verification.",
+        "NSLocationWhenInUseUsageDescription": "Location access is required to verify you are physically inside the campus geofence when marking attendance.",
+        "NSMicrophoneUsageDescription": "Microphone access is required to detect the inaudible classroom ultrasonic beacon (18.2-19.6 kHz) to prevent remote proxies."
       }
     },
     "android": {
       "package": "com.pwioi.attendance",
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_COARSE_LOCATION"
       ]
     },
     "web": {
@@ -30,6 +34,12 @@
         "expo-camera",
         {
           "cameraPermission": "Allow PW Attendance to access your camera for QR scanning and biometric verification."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow PW Attendance to verify your live campus GPS location during attendance."
         }
       ],
       "expo-asset",

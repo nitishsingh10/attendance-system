@@ -20,6 +20,21 @@ import {
   getDeviceHardwareBinding,
   signAttendanceChallenge,
 } from '@/services/deviceCrypto';
+import {
+  getLiveGpsFixAsync,
+  LiveGpsFix,
+  startGpsWatcherAsync,
+} from '@/services/locationService';
+import {
+  hasUltrasonicMicPermissionAsync,
+  isUltrasonicNativeAvailable,
+  recordUltrasonicPcmAsync,
+  requestUltrasonicMicPermissionAsync,
+} from '../modules/ultrasonic-audio';
+import {
+  decodePcmBase64ToFloat32,
+  decodeUltrasonicPacket,
+} from '@/services/ultrasonicDecoder';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 interface ChallengePayload {
@@ -48,6 +63,10 @@ interface SubmissionResult {
     signals: {
       qrValid: boolean;
       deviceSignatureValid: boolean;
+      gpsVerified?: boolean;
+      gpsDistanceMeters?: number | null;
+      ultrasonicVerified?: boolean;
+      ultrasonicConfidence?: number | null;
       faceConfidence: number | null;
       environmentConfidence: number | null;
       livenessScore: number | null;
@@ -73,10 +92,105 @@ export default function MarkAttendanceScreen() {
   const [step, setStep] = useState<'scan_qr' | 'capture_biometric' | 'result'>('scan_qr');
   const [scanLock, setScanLock] = useState(false);
   const [syncingQr, setSyncingQr] = useState(false);
+  const [waitingAudio, setWaitingAudio] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [challengeData, setChallengeData] = useState<ChallengePayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<SubmissionResult['record'] | null>(null);
+
+  const latestFixRef = useRef<LiveGpsFix | null>(null);
+  const latestAudioRef = useRef<{ code: string; confidence: number; decodedAt: number } | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<'checking' | 'ready' | 'mocked' | 'denied'>('checking');
+  const [audioStatus, setAudioStatus] = useState<'listening' | 'verified' | 'denied' | 'unsupported'>(
+    'listening'
+  );
+
+  // Foreground GPS watcher & mock-location detector
+  useEffect(() => {
+    if (!permission?.granted || step === 'result') return;
+    let active = true;
+    let subscription: { remove: () => void } | null = null;
+
+    getLiveGpsFixAsync()
+      .then((fix) => {
+        if (!active) return;
+        latestFixRef.current = fix;
+        setGpsStatus('ready');
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        setGpsStatus(msg.includes('mock') ? 'mocked' : 'denied');
+      });
+
+    startGpsWatcherAsync(
+      (fix) => {
+        if (!active) return;
+        latestFixRef.current = fix;
+        setGpsStatus('ready');
+      },
+      (msg) => {
+        if (!active) return;
+        setGpsStatus(msg.toLowerCase().includes('mock') ? 'mocked' : 'denied');
+      }
+    )
+      .then((sub) => {
+        if (active) subscription = sub;
+        else sub?.remove();
+      })
+      .catch(() => null);
+
+    return () => {
+      active = false;
+      subscription?.remove();
+    };
+  }, [permission?.granted, step]);
+
+  // Continuous rolling near-ultrasonic (18.2–19.6 kHz) listener while scanning QR
+  useEffect(() => {
+    if (!permission?.granted || step !== 'scan_qr') return;
+    if (!isUltrasonicNativeAvailable()) {
+      setAudioStatus('unsupported');
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        let granted = await hasUltrasonicMicPermissionAsync();
+        if (!granted) {
+          granted = await requestUltrasonicMicPermissionAsync();
+        }
+        if (!granted) {
+          if (!cancelled) setAudioStatus('denied');
+          return;
+        }
+
+        while (!cancelled) {
+          const pcm = await recordUltrasonicPcmAsync(1300);
+          if (cancelled || !pcm?.pcmBase64) break;
+
+          const samples = decodePcmBase64ToFloat32(pcm.pcmBase64);
+          const decoded = decodeUltrasonicPacket(samples, pcm.sampleRate);
+          if (decoded && !cancelled) {
+            latestAudioRef.current = {
+              code: decoded.code,
+              confidence: decoded.confidence,
+              decodedAt: Date.now(),
+            };
+            setAudioStatus('verified');
+            setWaitingAudio(false);
+          }
+        }
+      } catch {
+        if (!cancelled) setAudioStatus('listening');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [permission?.granted, step]);
 
   // Anti-tamper guard: invalidate active challenge if student backgrounds/leaves app mid-flow
   useEffect(() => {
@@ -119,6 +233,25 @@ export default function MarkAttendanceScreen() {
         throw new Error('Emulators are blocked from marking attendance.');
       }
 
+      // If ultrasonic is required and rolling listener hasn't caught a packet yet, wait briefly for next live QR
+      const recentAudio =
+        latestAudioRef.current && Date.now() - latestAudioRef.current.decodedAt <= 4500
+          ? latestAudioRef.current
+          : null;
+      if (mlSettings.ultrasonicRequired && !recentAudio && audioStatus === 'listening') {
+        setWaitingAudio(true);
+        setTimeout(() => setScanLock(false), 300);
+        return;
+      }
+      setWaitingAudio(false);
+
+      // Require fresh high-accuracy non-mocked GPS fix
+      const gpsFix =
+        latestFixRef.current && Date.now() - latestFixRef.current.capturedAt <= 15000
+          ? latestFixRef.current
+          : await getLiveGpsFixAsync();
+      latestFixRef.current = gpsFix;
+
       const payload = await mobileFetch<ChallengePayload>(
         `/api/v1/sessions/${encodeURIComponent(sessionPublicCode)}/challenge`,
         {
@@ -127,6 +260,9 @@ export default function MarkAttendanceScreen() {
             deviceId: localDeviceId,
             qrToken,
             deviceFingerprint: hardware.deviceFingerprint,
+            location: gpsFix,
+            ultrasonicToken: recentAudio?.code ?? null,
+            ultrasonicConfidence: recentAudio?.confidence ?? null,
             deviceIntegrity: hardware.deviceIntegrity,
           }),
         }
@@ -176,10 +312,18 @@ export default function MarkAttendanceScreen() {
         throw new Error('Camera failed to capture frames.');
       }
 
+      const gpsFix =
+        latestFixRef.current && Date.now() - latestFixRef.current.capturedAt <= 8000
+          ? latestFixRef.current
+          : await getLiveGpsFixAsync();
+      latestFixRef.current = gpsFix;
+
       const { challenge } = challengeData;
       const signedTimestamp = Math.floor(Date.now() / 1000);
       const framesHash = computeFramesHash(frames);
-      const messageToSign = `${challenge.challengeId}:${challenge.nonce}:${challenge.sessionId}:${signedTimestamp}:${framesHash}`;
+      const latFixed = gpsFix.latitude.toFixed(5);
+      const lngFixed = gpsFix.longitude.toFixed(5);
+      const messageToSign = `${challenge.challengeId}:${challenge.nonce}:${challenge.sessionId}:${signedTimestamp}:${framesHash}:${latFixed}:${lngFixed}`;
       const deviceSignature = await signAttendanceChallenge(messageToSign);
 
       const res = await mobileFetch<SubmissionResult>('/api/v1/student/attendance/submit', {
@@ -195,6 +339,7 @@ export default function MarkAttendanceScreen() {
           signedTimestamp,
           framesHash,
           framesBase64: frames,
+          location: gpsFix,
           deviceIntegrity: hardware.deviceIntegrity,
         }),
       });
@@ -253,6 +398,60 @@ export default function MarkAttendanceScreen() {
               </TouchableOpacity>
             </View>
             <Text style={styles.desc}>Align the projected QR code inside the frame below.</Text>
+            <View style={styles.sensorRow}>
+              <View
+                style={[
+                  styles.sensorPill,
+                  gpsStatus === 'ready'
+                    ? styles.sensorPillOk
+                    : gpsStatus === 'mocked' || gpsStatus === 'denied'
+                      ? styles.sensorPillErr
+                      : styles.sensorPillWarn,
+                ]}
+              >
+                <Ionicons
+                  name="location-outline"
+                  size={13}
+                  color={gpsStatus === 'ready' ? Colors.emeraldText : Colors.textPrimary}
+                />
+                <Text style={styles.sensorText}>
+                  {gpsStatus === 'ready'
+                    ? 'GPS Locked'
+                    : gpsStatus === 'mocked'
+                      ? 'Mock GPS Blocked'
+                      : gpsStatus === 'denied'
+                        ? 'GPS Required'
+                        : 'Checking GPS...'}
+                </Text>
+              </View>
+              {mlSettings.ultrasonicRequired && (
+                <View
+                  style={[
+                    styles.sensorPill,
+                    audioStatus === 'verified'
+                      ? styles.sensorPillOk
+                      : audioStatus === 'denied'
+                        ? styles.sensorPillErr
+                        : styles.sensorPillWarn,
+                  ]}
+                >
+                  <Ionicons
+                    name="volume-high-outline"
+                    size={13}
+                    color={audioStatus === 'verified' ? Colors.emeraldText : Colors.textPrimary}
+                  />
+                  <Text style={styles.sensorText}>
+                    {audioStatus === 'verified'
+                      ? 'Room Audio Verified'
+                      : audioStatus === 'denied'
+                        ? 'Mic Required'
+                        : audioStatus === 'unsupported'
+                          ? 'Native Audio Required'
+                          : 'Listening Room Audio...'}
+                  </Text>
+                </View>
+              )}
+            </View>
           </View>
 
           <View style={styles.cameraWrap}>
@@ -270,9 +469,11 @@ export default function MarkAttendanceScreen() {
                 <View style={[styles.corner, styles.bl]} />
                 <View style={[styles.corner, styles.br]} />
               </View>
-              {syncingQr && (
+              {(syncingQr || waitingAudio) && (
                 <View style={styles.phasePill}>
-                  <Text style={styles.phaseText}>Syncing live QR...</Text>
+                  <Text style={styles.phaseText}>
+                    {waitingAudio ? 'Listening for classroom beacon...' : 'Syncing live QR...'}
+                  </Text>
                 </View>
               )}
             </View>
@@ -376,6 +577,25 @@ export default function MarkAttendanceScreen() {
               <Text style={styles.signalLabel}>QR &amp; Device Integrity</Text>
               <Text style={styles.signalValue}>
                 {result.signals.qrValid && result.signals.deviceSignatureValid ? 'Verified' : 'Failed'}
+              </Text>
+            </View>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>Campus GPS Geofence</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.gpsVerified
+                  ? `Verified${
+                      result.signals.gpsDistanceMeters !== null &&
+                      result.signals.gpsDistanceMeters !== undefined
+                        ? ` (${Math.round(result.signals.gpsDistanceMeters)}m)`
+                        : ''
+                    }`
+                  : 'Checked'}
+              </Text>
+            </View>
+            <View style={styles.signalRow}>
+              <Text style={styles.signalLabel}>Room Ultrasonic (18.2–19.6 kHz)</Text>
+              <Text style={styles.signalValue}>
+                {result.signals.ultrasonicVerified ? 'Verified' : 'Skipped'}
               </Text>
             </View>
             <View style={styles.signalRow}>
@@ -530,4 +750,18 @@ const styles = StyleSheet.create({
   signalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   signalLabel: { fontSize: 13, color: Colors.textSecondary, fontWeight: '500' },
   signalValue: { fontSize: 13, color: Colors.textPrimary, fontWeight: '700' },
+  sensorRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  sensorPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  sensorPillOk: { backgroundColor: Colors.emeraldBg, borderColor: '#A7F3D0' },
+  sensorPillWarn: { backgroundColor: Colors.slateBadge, borderColor: Colors.border },
+  sensorPillErr: { backgroundColor: Colors.redBg, borderColor: '#FECACA' },
+  sensorText: { fontSize: 11, fontWeight: '700', color: Colors.textPrimary },
 });
