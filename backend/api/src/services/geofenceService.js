@@ -13,8 +13,10 @@
 const EARTH_RADIUS_METERS = 6371000;
 const MAX_LOCATION_AGE_MS = 25000;
 const MAX_FUTURE_SKEW_MS = 5000;
-const MAX_ALLOWED_ACCURACY_METERS = 200;
-const MAX_ACCURACY_CUSHION_METERS = 45;
+// Indoor Wi-Fi/cell-assisted positioning typically reports ~30–300m accuracy;
+// reject ultra-coarse (>600m) IP-level estimates while tolerating indoor drift.
+const MAX_ALLOWED_ACCURACY_METERS = 600;
+const MAX_ACCURACY_CUSHION_METERS = 120;
 
 function toRadians(deg) {
   return (deg * Math.PI) / 180;
@@ -142,7 +144,7 @@ export function evaluateGeofence({ location, classroom, settings, nowMs = Date.n
   const targetLon = hasClassroomGeo ? Number(classroom.longitude) : Number(settings.campusLongitude);
   const baseRadius = hasClassroomGeo
     ? Number(classroom.geofenceRadiusMeters || 150)
-    : Number(settings.campusRadiusMeters || 400);
+    : Number(settings.campusRadiusMeters || 500);
   const targetSource = hasClassroomGeo ? 'classroom' : 'campus';
 
   const distanceMeters = Math.round(haversineDistanceMeters(lat, lon, targetLat, targetLon));
@@ -156,7 +158,7 @@ export function evaluateGeofence({ location, classroom, settings, nowMs = Date.n
       distanceMeters,
       radiusMeters: baseRadius,
       targetSource,
-      error: `Outside ${targetSource} geofence (${distanceMeters}m away; max allowed ${baseRadius}m). Off-campus attendance is blocked.`,
+      error: `Outside approximate ${targetSource} zone (${distanceMeters}m away; allowed zone ~${baseRadius}m). Attendance rejected.`,
     };
   }
 

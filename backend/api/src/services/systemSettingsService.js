@@ -15,7 +15,7 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   ultrasonicRequired: true,
   campusLatitude: null,
   campusLongitude: null,
-  campusRadiusMeters: 400,
+  campusRadiusMeters: 500,
   faceStrongThreshold: 0.44,
   faceBorderlineThreshold: 0.34,
   faceHardMismatchThreshold: 0.20,

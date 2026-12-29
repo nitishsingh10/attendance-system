@@ -19,6 +19,7 @@ Base URL: `https://api.attendance.nitishsingh.in/api/v1` (Local: `http://localho
 - `GET /admin/subjects`, `POST /admin/subjects`, `PATCH /admin/subjects/:id` — Manage subjects.
 - `GET /admin/batch-subjects`, `POST /admin/batch-subjects`, `PATCH /admin/batch-subjects/:id`, `DELETE /admin/batch-subjects/:id` — Assign/change subjects & teachers per batch.
 - `GET /admin/classrooms`, `POST /admin/classrooms`, `PATCH /admin/classrooms/:id/geofence` — Manage classrooms and room-level GPS geofences.
+- `GET /admin/geocode?q=...` — Resolve campus/place search or Google Maps URL into coordinates for approximate zone setup.
 - `POST /admin/classrooms/:id/references`, `DELETE /admin/classrooms/:id/references/:refId` — Enroll/delete classroom environment reference descriptors in ML service.
 - `GET /admin/ml-settings`, `PATCH /admin/ml-settings` — Read/update `mlVerificationEnabled`, `mlSelfTrainingEnabled`, `geofenceRequired`, `ultrasonicRequired`, campus GPS coordinates/radius, calibrated thresholds, and RL feedback stats.
 - `POST /admin/ml-settings/calibrate`, `POST /admin/ml-settings/reset-thresholds` — Trigger or reset RL threshold calibration.

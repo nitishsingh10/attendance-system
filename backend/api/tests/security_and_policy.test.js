@@ -296,6 +296,22 @@ test('Mandatory GPS geofence blocks mocked locations, stale fixes, and off-campu
   assert.equal(outside.ok, false);
   assert.equal(outside.code, 'OUTSIDE_CAMPUS_GEOFENCE');
 
+  // Approximate indoor GPS accuracy (~280m) still accepted inside campus zone
+  const indoorApprox = evaluateGeofence({
+    location: {
+      latitude: 12.9722,
+      longitude: 77.5949,
+      accuracyMeters: 280,
+      isMocked: false,
+      capturedAt: nowMs - 1500,
+    },
+    classroom: null,
+    settings,
+    nowMs,
+  });
+  assert.equal(indoorApprox.ok, true);
+  assert.equal(indoorApprox.verified, true);
+
   // Fail-closed when unconfigured
   const unconfigured = evaluateGeofence({
     location: {

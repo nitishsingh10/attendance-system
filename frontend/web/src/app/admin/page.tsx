@@ -194,7 +194,13 @@ export default function AdminDashboardPage() {
 
   const [campusLatInput, setCampusLatInput] = useState('');
   const [campusLngInput, setCampusLngInput] = useState('');
-  const [campusRadiusInput, setCampusRadiusInput] = useState('400');
+  const [campusRadiusInput, setCampusRadiusInput] = useState('500');
+  const [locationQuery, setLocationQuery] = useState('');
+  const [locationResults, setLocationResults] = useState<
+    Array<{ label: string; latitude: number; longitude: number }>
+  >([]);
+  const [searchingLocation, setSearchingLocation] = useState(false);
+  const [roomLocationQuery, setRoomLocationQuery] = useState('');
 
   const loadData = useCallback(async () => {
     try {
@@ -230,7 +236,7 @@ export default function AdminDashboardPage() {
       if (mlRes.settings.campusLongitude !== null) {
         setCampusLngInput(String(mlRes.settings.campusLongitude));
       }
-      setCampusRadiusInput(String(mlRes.settings.campusRadiusMeters ?? 400));
+      setCampusRadiusInput(String(mlRes.settings.campusRadiusMeters ?? 500));
 
       if (bRes.batches[0] && !mapBatchId) setMapBatchId(bRes.batches[0].id);
       if (sRes.subjects[0] && !mapSubjectId) setMapSubjectId(sRes.subjects[0].id);
@@ -501,30 +507,69 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const fillMyGps = (target: 'campus' | 'classroom') => {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setError('Geolocation is not supported in this browser.');
+  const parseCoordsFromText = (raw: string): { latitude: number; longitude: number } | null => {
+    const m =
+      raw.match(/@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+      raw.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/) ||
+      raw.match(/[?&](?:q|ll|center)=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+      raw.match(/^\s*(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)\s*$/);
+    if (!m) return null;
+    const latitude = Number(m[1]);
+    const longitude = Number(m[2]);
+    if (
+      !Number.isFinite(latitude) ||
+      !Number.isFinite(longitude) ||
+      latitude < -90 ||
+      latitude > 90 ||
+      longitude < -180 ||
+      longitude > 180
+    ) {
+      return null;
+    }
+    return { latitude, longitude };
+  };
+
+  const searchLocation = async (queryText: string, target: 'campus' | 'classroom') => {
+    const q = queryText.trim();
+    if (!q) return;
+    setError(null);
+    setNotice(null);
+
+    // Fast path: instant extraction for Google Maps URLs or "lat, lng"
+    const direct = parseCoordsFromText(q);
+    if (direct) {
+      if (target === 'campus') {
+        setCampusLatInput(direct.latitude.toFixed(6));
+        setCampusLngInput(direct.longitude.toFixed(6));
+        setLocationResults([]);
+        setNotice('Coordinates extracted from link. Choose approximate zone radius and click Add / Save Zone.');
+      } else {
+        setCLat(direct.latitude.toFixed(6));
+        setCLng(direct.longitude.toFixed(6));
+        setNotice('Room coordinates extracted from link.');
+      }
       return;
     }
-    setError(null);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const latStr = pos.coords.latitude.toFixed(6);
-        const lngStr = pos.coords.longitude.toFixed(6);
-        if (target === 'campus') {
-          setCampusLatInput(latStr);
-          setCampusLngInput(lngStr);
-        } else {
-          setCLat(latStr);
-          setCLng(lngStr);
-        }
-        setNotice(`Captured current GPS coordinates (${latStr}, ${lngStr}).`);
-      },
-      (err) => {
-        setError(`Could not read browser GPS: ${err.message}`);
-      },
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
+
+    setSearchingLocation(true);
+    try {
+      const res = await apiFetch<{
+        results: Array<{ label: string; latitude: number; longitude: number }>;
+      }>(`/api/v1/admin/geocode?q=${encodeURIComponent(q)}`);
+      if (res.results.length === 0) {
+        setError('No matching place found. Try a broader area name or paste a Google Maps URL.');
+      } else if (target === 'classroom') {
+        setCLat(res.results[0].latitude.toFixed(6));
+        setCLng(res.results[0].longitude.toFixed(6));
+        setNotice(`Selected room location: ${res.results[0].label}`);
+      } else {
+        setLocationResults(res.results);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Location lookup failed');
+    } finally {
+      setSearchingLocation(false);
+    }
   };
 
   const saveCampusGeofence = async (e: React.FormEvent) => {
@@ -1020,40 +1065,55 @@ export default function AdminDashboardPage() {
               onChange={(e) => setCBuilding(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                type="number"
-                step="any"
-                placeholder="Lat (opt)"
-                value={cLat}
-                onChange={(e) => setCLat(e.target.value)}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              />
-              <input
-                type="number"
-                step="any"
-                placeholder="Lng (opt)"
-                value={cLng}
-                onChange={(e) => setCLng(e.target.value)}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              />
-              <input
-                type="number"
-                min={30}
-                max={3000}
-                placeholder="Radius (m)"
-                value={cRadius}
-                onChange={(e) => setCRadius(e.target.value)}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-xs"
-              />
+            <div className="space-y-2 rounded-lg border border-slate-100 bg-slate-50 p-3">
+              <p className="text-[11px] font-semibold uppercase text-slate-500">
+                Add Room Location (Optional Approximate Zone)
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Search place or paste Google Maps link"
+                  value={roomLocationQuery}
+                  onChange={(e) => setRoomLocationQuery(e.target.value)}
+                  className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={searchingLocation}
+                  onClick={() => searchLocation(roomLocationQuery, 'classroom')}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Find
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <input
+                  type="number"
+                  step="any"
+                  placeholder="Lat (opt)"
+                  value={cLat}
+                  onChange={(e) => setCLat(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                />
+                <input
+                  type="number"
+                  step="any"
+                  placeholder="Lng (opt)"
+                  value={cLng}
+                  onChange={(e) => setCLng(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                />
+                <input
+                  type="number"
+                  min={50}
+                  max={3000}
+                  placeholder="Radius (m)"
+                  value={cRadius}
+                  onChange={(e) => setCRadius(e.target.value)}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                />
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => fillMyGps('classroom')}
-              className="w-full rounded-lg border border-slate-300 bg-slate-50 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-            >
-              Fill My Current GPS for Room
-            </button>
             <button
               type="submit"
               className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
@@ -1194,69 +1254,146 @@ export default function AdminDashboardPage() {
               </div>
             </div>
 
-            <form
-              onSubmit={saveCampusGeofence}
-              className="grid gap-3 border-t border-slate-100 pt-4 sm:grid-cols-4 sm:items-end"
-            >
+            {/* Add Location & Approximate Campus Zone Setup */}
+            <div className="space-y-4 border-t border-slate-100 pt-4">
               <div>
-                <label className="block text-[11px] font-semibold uppercase text-slate-500">
-                  Campus Latitude
-                </label>
-                <input
-                  type="number"
-                  step="any"
-                  required
-                  placeholder="12.971600"
-                  value={campusLatInput}
-                  onChange={(e) => setCampusLatInput(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
+                <p className="text-xs font-bold text-slate-900">
+                  Add Location &amp; Approximate Zone
+                </p>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  GPS indoors is approximate—pick your campus location (search by name, paste a
+                  Google Maps link, or enter coordinates) to define an approximate zone. Students
+                  found outside this range are rejected.
+                </p>
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold uppercase text-slate-500">
-                  Campus Longitude
-                </label>
+
+              <div className="flex flex-wrap gap-2">
                 <input
-                  type="number"
-                  step="any"
-                  required
-                  placeholder="77.594600"
-                  value={campusLngInput}
-                  onChange={(e) => setCampusLngInput(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  type="text"
+                  placeholder="Search campus name / area OR paste Google Maps URL"
+                  value={locationQuery}
+                  onChange={(e) => setLocationQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      searchLocation(locationQuery, 'campus');
+                    }
+                  }}
+                  className="min-w-[240px] flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold uppercase text-slate-500">
-                  Radius (meters)
-                </label>
-                <input
-                  type="number"
-                  min={50}
-                  max={5000}
-                  required
-                  value={campusRadiusInput}
-                  onChange={(e) => setCampusRadiusInput(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-              <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => fillMyGps('campus')}
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  disabled={searchingLocation || !locationQuery.trim()}
+                  onClick={() => searchLocation(locationQuery, 'campus')}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
                 >
-                  Use My GPS
+                  {searchingLocation ? 'Searching...' : 'Add Location'}
                 </button>
+              </div>
+
+              {locationResults.length > 0 && (
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50">
+                  {locationResults.map((res, idx) => (
+                    <button
+                      key={`${res.latitude}-${res.longitude}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setCampusLatInput(res.latitude.toFixed(6));
+                        setCampusLngInput(res.longitude.toFixed(6));
+                        setLocationResults([]);
+                        setNotice(`Selected location: ${res.label}`);
+                      }}
+                      className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-slate-100"
+                    >
+                      <span className="font-medium text-slate-800">{res.label}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                        {res.latitude.toFixed(4)}, {res.longitude.toFixed(4)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <form onSubmit={saveCampusGeofence} className="grid gap-3 sm:grid-cols-4 sm:items-end">
+                <div>
+                  <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                    Campus Latitude
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    placeholder="12.971600"
+                    value={campusLatInput}
+                    onChange={(e) => setCampusLatInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                    Campus Longitude
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    placeholder="77.594600"
+                    value={campusLngInput}
+                    onChange={(e) => setCampusLngInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold uppercase text-slate-500">
+                    Approx Zone Radius (m)
+                  </label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={5000}
+                    required
+                    value={campusRadiusInput}
+                    onChange={(e) => setCampusRadiusInput(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
                 <button
                   type="submit"
                   disabled={mlBusy}
-                  className="flex-1 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  className="rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
                 >
-                  Save Geofence
+                  Save Zone
                 </button>
+              </form>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-medium text-slate-500">Zone Presets:</span>
+                {[
+                  { label: '300m (Building)', value: '300' },
+                  { label: '500m (Campus)', value: '500' },
+                  { label: '1000m (Large Zone)', value: '1000' },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setCampusRadiusInput(preset.value)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold ${
+                      campusRadiusInput === preset.value
+                        ? 'bg-slate-900 text-white'
+                        : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+                {mlSettings?.campusLatitude !== null && mlSettings?.campusLongitude !== null && (
+                  <span className="ml-auto rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+                    Active Zone: {mlSettings?.campusLatitude?.toFixed(4)},{' '}
+                    {mlSettings?.campusLongitude?.toFixed(4)} (~{mlSettings?.campusRadiusMeters}m)
+                  </span>
+                )}
               </div>
-            </form>
+            </div>
           </div>
 
           {/* Runtime Mode Switches */}

@@ -40,8 +40,17 @@ export async function getLiveGpsFixAsync(): Promise<LiveGpsFix> {
     throw new Error('Location permission is mandatory to verify campus proximity.');
   }
 
+  // Use recent cached non-mocked fix if fresh (<15s), else fetch Balanced indoor-friendly GPS+Wi-Fi fix
+  const lastKnown = await Location.getLastKnownPositionAsync({
+    maxAge: 15000,
+    requiredAccuracy: 350,
+  });
+  if (lastKnown) {
+    return toFix(lastKnown);
+  }
+
   const loc = await Location.getCurrentPositionAsync({
-    accuracy: Location.Accuracy.High,
+    accuracy: Location.Accuracy.Balanced,
   });
   return toFix(loc);
 }
@@ -58,9 +67,9 @@ export async function startGpsWatcherAsync(
 
   return Location.watchPositionAsync(
     {
-      accuracy: Location.Accuracy.High,
-      timeInterval: 2000,
-      distanceInterval: 3,
+      accuracy: Location.Accuracy.Balanced,
+      timeInterval: 2500,
+      distanceInterval: 5,
     },
     (loc) => {
       try {

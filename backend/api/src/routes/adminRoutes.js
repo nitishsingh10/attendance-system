@@ -949,6 +949,74 @@ router.patch('/ml-settings', async (req, res, next) => {
   }
 });
 
+/**
+ * GET /api/v1/admin/geocode?q=<place name | Google Maps URL | lat,lng>
+ * Resolves a college/campus place query into candidate coordinates so Admin can set
+ * an approximate geofence zone without relying on browser geolocation.
+ */
+router.get('/geocode', async (req, res, next) => {
+  try {
+    const q = z.string().min(2).max(240).trim().parse(req.query.q);
+
+    // 1. Direct support for Google Maps URLs (@lat,lng / !3dlat!4dlng / q=lat,lng) or raw "lat, lng"
+    const coordMatch =
+      q.match(/@(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+      q.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/) ||
+      q.match(/[?&](?:q|ll|center)=(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/) ||
+      q.match(/^\s*(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)\s*$/);
+
+    if (coordMatch) {
+      const latitude = Number(coordMatch[1]);
+      const longitude = Number(coordMatch[2]);
+      if (
+        Number.isFinite(latitude) &&
+        Number.isFinite(longitude) &&
+        latitude >= -90 &&
+        latitude <= 90 &&
+        longitude >= -180 &&
+        longitude <= 180
+      ) {
+        return res.json({
+          results: [
+            {
+              label: `Coordinates (${latitude.toFixed(6)}, ${longitude.toFixed(6)})`,
+              latitude,
+              longitude,
+            },
+          ],
+        });
+      }
+    }
+
+    // 2. Lookup place/campus name via OpenStreetMap Nominatim
+    const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(q)}`;
+    const geoRes = await fetch(url, {
+      headers: {
+        'User-Agent': 'PW-Attendance-Admin/1.0',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!geoRes.ok) {
+      return res.status(502).json({ error: 'Location search service unavailable. Enter coordinates or paste a Google Maps link.' });
+    }
+
+    const rawList = await geoRes.json();
+    const results = (Array.isArray(rawList) ? rawList : [])
+      .map((item) => ({
+        label: String(item.display_name || ''),
+        latitude: Number(item.lat),
+        longitude: Number(item.lon),
+      }))
+      .filter((r) => r.label && Number.isFinite(r.latitude) && Number.isFinite(r.longitude));
+
+    res.json({ results });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/ml-settings/calibrate', async (req, res, next) => {
   try {
     const result = await calibrateThresholdsFromFeedback();
