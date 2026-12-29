@@ -401,10 +401,16 @@ export default function TeacherDashboardPage() {
       const res = await apiFetch<{ items: GalleryItem[] }>(
         `/api/v1/teacher/sessions/${s.id}/evidence-gallery`
       );
+      const priority: Record<string, number> = { flagged: 0, pending: 1, rejected: 2, approved: 3 };
+      const sortedItems = [...res.items].sort((a, b) => {
+        const diff = (priority[a.status] ?? 9) - (priority[b.status] ?? 9);
+        if (diff !== 0) return diff;
+        return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
+      });
       setGalleryModal({
         sessionId: s.id,
         title: `${s.subjectCode} — ${s.batchCode}`,
-        items: res.items,
+        items: sortedItems,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load session photos');
@@ -1157,7 +1163,11 @@ export default function TeacherDashboardPage() {
                   return (
                     <div
                       key={item.recordId}
-                      className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-4"
+                      className={`flex flex-col justify-between rounded-xl border p-4 ${
+                        item.status === 'flagged'
+                          ? 'border-amber-300 bg-amber-50'
+                          : 'border-slate-200 bg-white'
+                      }`}
                     >
                       <div>
                         <div className="aspect-[4/3] w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100">

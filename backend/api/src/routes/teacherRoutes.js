@@ -562,37 +562,49 @@ router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
       .where(eq(attendanceRecords.sessionId, sessionId))
       .orderBy(desc(attendanceRecords.submittedAt));
 
+    const statusRank = { flagged: 0, pending: 1, rejected: 2, approved: 3 };
     const now = new Date();
-    const items = records.map((r) => {
-      let dataUrl = null;
-      if (r.encryptedImage && r.iv && r.authTag && (!r.evidenceExpiresAt || new Date(r.evidenceExpiresAt) > now)) {
-        try {
-          const b64 = decryptAESGCM(
-            { ciphertext: r.encryptedImage, iv: r.iv, authTag: r.authTag },
-            env.BIOMETRIC_ENCRYPTION_KEY
-          );
-          dataUrl = `data:${r.mimeType || 'image/jpeg'};base64,${b64}`;
-        } catch {
-          dataUrl = null;
+    const items = records
+      .map((r) => {
+        let dataUrl = null;
+        if (
+          r.encryptedImage &&
+          r.iv &&
+          r.authTag &&
+          (!r.evidenceExpiresAt || new Date(r.evidenceExpiresAt) > now)
+        ) {
+          try {
+            const b64 = decryptAESGCM(
+              { ciphertext: r.encryptedImage, iv: r.iv, authTag: r.authTag },
+              env.BIOMETRIC_ENCRYPTION_KEY
+            );
+            dataUrl = `data:${r.mimeType || 'image/jpeg'};base64,${b64}`;
+          } catch {
+            dataUrl = null;
+          }
         }
-      }
-      return {
-        recordId: r.recordId,
-        studentId: r.studentId,
-        studentName: r.studentName,
-        studentEmail: r.studentEmail,
-        rollNumber: r.rollNumber,
-        status: r.status,
-        submissionMethod: r.submissionMethod,
-        faceConfidence: r.faceConfidence,
-        environmentConfidence: r.environmentConfidence,
-        livenessScore: r.livenessScore,
-        riskLevel: r.riskLevel,
-        riskFlags: r.riskFlags,
-        submittedAt: r.submittedAt,
-        dataUrl,
-      };
-    });
+        return {
+          recordId: r.recordId,
+          studentId: r.studentId,
+          studentName: r.studentName,
+          studentEmail: r.studentEmail,
+          rollNumber: r.rollNumber,
+          status: r.status,
+          submissionMethod: r.submissionMethod,
+          faceConfidence: r.faceConfidence,
+          environmentConfidence: r.environmentConfidence,
+          livenessScore: r.livenessScore,
+          riskLevel: r.riskLevel,
+          riskFlags: r.riskFlags,
+          submittedAt: r.submittedAt,
+          dataUrl,
+        };
+      })
+      .sort((a, b) => {
+        const rankDiff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+        if (rankDiff !== 0) return rankDiff;
+        return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
+      });
 
     await logAudit({
       actorId: req.user.id,
