@@ -1,19 +1,17 @@
 /**
- * @fileoverview Hann-Windowed Goertzel Decoder for Near-Ultrasonic Audio Challenges (18.2–19.6 kHz).
+ * @fileoverview Hann-Windowed Goertzel Decoder for Continuous-Phase Near-Ultrasonic Audio (18.2–19.6 kHz).
  *
- * Matches the backend `ultrasonicService.js` and Web Audio `UltrasonicBeaconPlayer` specs:
+ * Matches `UltrasonicBeaconPlayer` & `ultrasonicService.js`:
  * - Frequencies: [18200, 18400, 18600, 18800, 19000, 19200, 19400, 19600] Hz
- * - Preamble: 90 ms simultaneous dual-tone (18.2 kHz + 19.6 kHz)
+ * - Sequential Sync: Sync1 = 19.6 kHz (70 ms) -> Sync2 = 18.2 kHz (70 ms)
  * - Symbols: 8 FSK symbols of 65 ms each (6 HMAC octal data digits + 2 CRC6 digits)
- *
- * Pure TypeScript with zero native dependencies so the exact DSP math is unit-tested in Node.
  */
 
 export const ULTRASONIC_FREQS = [18200, 18400, 18600, 18800, 19000, 19200, 19400, 19600];
-const PREAMBLE_MS = 90;
+const SYNC_MS = 70;
 const SYMBOL_MS = 65;
-const SYMBOL_ANALYSIS_MS = 45;
-const PREAMBLE_SEARCH_HOP_MS = 12;
+const SYMBOL_ANALYSIS_MS = 42;
+const SEARCH_HOP_MS = 12;
 
 export interface DecodedUltrasonicResult {
   code: string;
@@ -79,7 +77,6 @@ export function goertzelPower(
   let q2 = 0;
 
   for (let k = 0; k < n; k += 1) {
-    // Hann window removes step-edge spectral sidelobes from surrounding voice/noise
     const w = 0.5 * (1 - Math.cos((2 * Math.PI * k) / (n - 1)));
     const x = samples[startIdx + k] * w;
     q0 = coeff * q1 - q2 + x;
@@ -104,9 +101,9 @@ function measureAllBins(
   return powers;
 }
 
-function medianOfMiddleBins(powers: number[]): number {
-  const mid = powers.slice(1, 7).sort((a, b) => a - b);
-  return (mid[2] + mid[3]) / 2;
+function medianPower(powers: number[]): number {
+  const sorted = [...powers].sort((a, b) => a - b);
+  return (sorted[3] + sorted[4]) / 2;
 }
 
 /**
@@ -119,48 +116,55 @@ export function decodeUltrasonicPacket(
   if (!samples || sampleRate < 40000) return null;
 
   const analysisSamples = Math.floor((sampleRate * SYMBOL_ANALYSIS_MS) / 1000);
-  const hopSamples = Math.floor((sampleRate * PREAMBLE_SEARCH_HOP_MS) / 1000);
-  const preambleSamples = Math.floor((sampleRate * PREAMBLE_MS) / 1000);
+  const hopSamples = Math.floor((sampleRate * SEARCH_HOP_MS) / 1000);
+  const syncSamples = Math.floor((sampleRate * SYNC_MS) / 1000);
   const symbolSamples = Math.floor((sampleRate * SYMBOL_MS) / 1000);
   const packetBodySamples = 8 * symbolSamples;
 
-  if (samples.length < preambleSamples + packetBodySamples) return null;
+  if (samples.length < 2 * syncSamples + packetBodySamples) return null;
 
-  // Step 1: Rank candidate dual-tone sync preamble windows (18.2 kHz + 19.6 kHz)
-  const candidates: Array<{ centerIdx: number; score: number }> = [];
-  const maxPreambleStart = samples.length - packetBodySamples - analysisSamples;
+  // Step 1: Rank candidate sequential Sync1 (19.6 kHz) -> Sync2 (18.2 kHz) transitions
+  const candidates: Array<{ sync2CenterIdx: number; score: number }> = [];
+  const maxSync2Start = samples.length - packetBodySamples - analysisSamples;
 
-  for (let idx = 0; idx <= maxPreambleStart; idx += hopSamples) {
-    const powers = measureAllBins(samples, idx, analysisSamples, sampleRate);
-    const noiseFloor = Math.max(medianOfMiddleBins(powers), 1e-13);
-    const dualMin = Math.min(powers[0], powers[7]);
-    const score = dualMin / noiseFloor;
-    if (score >= 2.2) {
-      candidates.push({ centerIdx: idx + Math.floor(analysisSamples / 2), score });
+  for (let sync2Idx = syncSamples; sync2Idx <= maxSync2Start; sync2Idx += hopSamples) {
+    const sync1Idx = sync2Idx - syncSamples;
+    const p1 = measureAllBins(samples, sync1Idx, analysisSamples, sampleRate);
+    const p2 = measureAllBins(samples, sync2Idx, analysisSamples, sampleRate);
+
+    const snr1 = p1[7] / Math.max(medianPower(p1), 1e-14);
+    const snr2 = p2[0] / Math.max(medianPower(p2), 1e-14);
+    const score = Math.min(snr1, snr2);
+
+    if (score >= 1.8) {
+      candidates.push({
+        sync2CenterIdx: sync2Idx + Math.floor(analysisSamples / 2),
+        score,
+      });
     }
   }
 
   candidates.sort((a, b) => b.score - a.score);
 
-  // Deduplicate close candidates within 180 ms and keep top 8 distinct peaks
-  const peaks: Array<{ centerIdx: number; score: number }> = [];
-  const minPeakSpacing = Math.floor(sampleRate * 0.18);
+  // Keep distinct peaks spaced by >= 90ms so even rare [7,0] in data cannot crowd out real sync
+  const peaks: Array<{ sync2CenterIdx: number; score: number }> = [];
+  const minPeakSpacing = Math.floor(sampleRate * 0.09);
   for (const c of candidates) {
-    if (peaks.every((p) => Math.abs(p.centerIdx - c.centerIdx) > minPeakSpacing)) {
+    if (peaks.every((p) => Math.abs(p.sync2CenterIdx - c.sync2CenterIdx) > minPeakSpacing)) {
       peaks.push(c);
-      if (peaks.length >= 8) break;
+      if (peaks.length >= 12) break;
     }
   }
 
-  // Step 2: Try fine symbol timing offsets around each preamble peak
+  // Step 2: Try fine symbol timing offsets around each Sync2 end edge
   const fineOffsetsMs = [0, 6, -6, 12, -12, 18, -18];
-  const halfPreamble = Math.floor(preambleSamples / 2);
+  const halfSync = Math.floor(syncSamples / 2);
   const symbolCenterMargin = Math.floor((symbolSamples - analysisSamples) / 2);
 
   for (const peak of peaks) {
     for (const offsetMs of fineOffsetsMs) {
       const offsetSamples = Math.round((sampleRate * offsetMs) / 1000);
-      const bodyStart = peak.centerIdx + halfPreamble + offsetSamples;
+      const bodyStart = peak.sync2CenterIdx + halfSync + offsetSamples;
       if (bodyStart < 0 || bodyStart + packetBodySamples > samples.length) continue;
 
       const digits: number[] = [];
@@ -184,14 +188,14 @@ export function decodeUltrasonicPacket(
           }
         }
 
-        const snr = bestVal / Math.max(secondVal, 1e-13);
+        const snr = bestVal / Math.max(secondVal, 1e-14);
         digits.push(bestIdx);
         sumSnr += snr;
         if (snr < minSnr) minSnr = snr;
       }
 
       const avgSnr = sumSnr / 8;
-      if (avgSnr < 1.5 || minSnr < 1.1) continue;
+      if (avgSnr < 1.45 || minSnr < 1.08) continue;
 
       const dataDigits = digits.slice(0, 6);
       const [c0, c1] = computeUltrasonicCrc6(dataDigits);
