@@ -145,10 +145,10 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
       })
       .returning();
 
-    // Prime the initial rotating cryptographic key, 1s QR frame, & 3s ultrasonic frame
+    // Prime the initial rotating cryptographic Redis key & 3s ultrasonic frame while keeping QR image static
     const keyInfo = await getOrRotateSessionKey(created.id, created.keyRotationSeconds);
     const fullSession = await loadAndRefreshSession(eq(attendanceSessions.id, created.id));
-    const qrFrame = generateRotatingQrFrame(fullSession.id, fullSession.sessionPublicCode);
+    const staticQrPayload = `pwatt://session/${fullSession.sessionPublicCode}`;
     const ultrasonicFrame = generateUltrasonicFrame(fullSession.id);
 
     await logAudit({
@@ -167,7 +167,7 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
 
     res.status(201).json({
       session: fullSession,
-      qrPayload: qrFrame.qrPayload,
+      qrPayload: staticQrPayload,
       ultrasonic: {
         packetDigits: ultrasonicFrame.packetDigits,
         freqs: ultrasonicFrame.freqs,
@@ -205,10 +205,8 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
       session.status === 'active'
         ? await getOrRotateSessionKey(session.id, session.keyRotationSeconds)
         : null;
-    const qrFrame =
-      session.status === 'active'
-        ? generateRotatingQrFrame(session.id, session.sessionPublicCode)
-        : null;
+    const staticQrPayload =
+      session.status === 'active' ? `pwatt://session/${session.sessionPublicCode}` : null;
     const ultrasonicFrame =
       session.status === 'active' ? generateUltrasonicFrame(session.id) : null;
 
@@ -233,7 +231,7 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
         remainingSeconds,
         durationSeconds: session.durationSeconds,
       },
-      qrPayload: qrFrame ? qrFrame.qrPayload : null,
+      qrPayload: staticQrPayload,
       ultrasonic: ultrasonicFrame
         ? {
             packetDigits: ultrasonicFrame.packetDigits,
@@ -305,10 +303,8 @@ router.get('/:code/qr-stream', async (req, res) => {
         current.status === 'active'
           ? await getOrRotateSessionKey(current.id, current.keyRotationSeconds)
           : null;
-      const qrFrame =
-        current.status === 'active'
-          ? generateRotatingQrFrame(current.id, current.sessionPublicCode, nowMs)
-          : null;
+      const staticQrPayload =
+        current.status === 'active' ? `pwatt://session/${current.sessionPublicCode}` : null;
       const ultrasonicFrame =
         current.status === 'active' ? generateUltrasonicFrame(current.id, nowMs) : null;
       const [stats] = await db
@@ -321,7 +317,7 @@ router.get('/:code/qr-stream', async (req, res) => {
         `data: ${JSON.stringify({
           status: current.status,
           remainingSeconds,
-          qrPayload: qrFrame?.qrPayload ?? null,
+          qrPayload: staticQrPayload,
           ultrasonic: ultrasonicFrame
             ? {
                 packetDigits: ultrasonicFrame.packetDigits,
@@ -415,7 +411,7 @@ router.post(
       const body = z
         .object({
           deviceId: z.string().uuid(),
-          qrToken: z.string().min(8).max(64),
+          qrToken: z.string().min(4).max(64).optional().nullable(),
           deviceFingerprint: z.string().min(4).max(200).optional(),
           location: z
             .object({
@@ -459,17 +455,20 @@ router.post(
         return res.status(410).json({ error: 'This attendance session has already ended.' });
       }
 
-      // Enforce sub-2-second rotating QR credential validity (blocks WhatsApp/screenshot sharing)
-      const qrCheck = verifyRotatingQrToken(session.id, body.qrToken);
-      if (!qrCheck.valid) {
-        const status = qrCheck.reason === 'qr_token_expired' ? 410 : 401;
-        return res.status(status).json({
-          error:
-            qrCheck.reason === 'qr_token_expired'
-              ? 'QR credential expired. Scan the live screen.'
-              : 'Invalid QR credential.',
-          code: qrCheck.reason === 'qr_token_expired' ? 'QR_TOKEN_EXPIRED' : 'QR_TOKEN_INVALID',
-        });
+      // Verify rotating QR token if provided; static QR (`pwatt://session/<code_>`) relies on
+      // rotating Redis session keys + 18.2–19.6 kHz ultrasonic token + mandatory GPS geofence.
+      if (body.qrToken) {
+        const qrCheck = verifyRotatingQrToken(session.id, body.qrToken);
+        if (!qrCheck.valid) {
+          const status = qrCheck.reason === 'qr_token_expired' ? 410 : 401;
+          return res.status(status).json({
+            error:
+              qrCheck.reason === 'qr_token_expired'
+                ? 'QR credential expired. Scan the live screen.'
+                : 'Invalid QR credential.',
+            code: qrCheck.reason === 'qr_token_expired' ? 'QR_TOKEN_EXPIRED' : 'QR_TOKEN_INVALID',
+          });
+        }
       }
 
       if (await isSessionAttemptLocked(session.id, req.user.id)) {

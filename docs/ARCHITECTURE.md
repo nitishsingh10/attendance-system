@@ -32,10 +32,10 @@
 
 ## 2. Anti-Share & Anti-Video-Call-Proxy Protocol
 
-1. **Sub-2-Second Rotating QR (`redisService.js`)**:
+1. **Immutable Stable-QR Image + Invisible Key Rotation (`redisService.js`)**:
    - Teacher starts a session (`POST /api/v1/sessions`).
-   - Every `1,000 ms`, `LiveQrProjector.tsx` receives a fresh HMAC-bound QR frame via SSE (`/api/v1/sessions/:code/qr-stream`): `pwatt://q/<sessionPublicCode>.<slot>.<mac>`.
-   - `verifyRotatingQrToken` rejects any QR token older than `1,800 ms`, blocking WhatsApp/screenshot sharing.
+   - `LiveQrProjector.tsx` renders `pwatt://session/<sessionPublicCode>` **once**—the QR pixels never shift, animate, or flicker during the class.
+   - Underneath, Redis rotates cryptographic epoch keys (`getOrRotateSessionKey`) and issues single-use HMAC-signed challenges consumed via `GETDEL`.
 2. **Near-Ultrasonic Acoustic Challenge (18.2–19.6 kHz, `ultrasonicService.js`)**:
    - Simultaneously while active, the teacher projector plays a rotating 8-tone FSK beacon (`[18200..19600]` Hz, `90 ms` dual-tone preamble + `6` HMAC data octal symbols + `2` CRC6 symbols, rotating every `3,000 ms`).
    - VoIP / video-call codecs (WhatsApp, Zoom, Google Meet) strip frequencies above ~8–16 kHz, preventing remote attendees from receiving the acoustic token.
