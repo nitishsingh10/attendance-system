@@ -61,7 +61,7 @@ export default function HomePage() {
           <button
             type="button"
             disabled={redirecting}
-            onClick={() => startGoogleOAuth(false, 'student')}
+            onClick={() => startGoogleOAuth(true, 'student')}
             className="flex w-full items-center justify-center gap-2.5 rounded-xl bg-slate-900 px-5 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
           >
             <Users className="h-4 w-4" />

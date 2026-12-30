@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Calendar, BookOpen, Smartphone, X } from 'lucide-react';
+import { Calendar, BookOpen, RefreshCw, Smartphone, X } from 'lucide-react';
 import { apiFetch, CourseBreakdownItem } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { AppShell } from '@/components/AppShell';
@@ -43,8 +43,10 @@ interface ScheduleEvent {
   location: string | null;
   startTime: string;
   endTime: string;
-  subjectCode: string;
-  subjectName: string;
+  isAllDay?: boolean;
+  source?: 'faculty_class' | 'student_calendar';
+  subjectCode: string | null;
+  subjectName: string | null;
   teacherName: string | null;
   classroomCode: string | null;
 }
@@ -56,6 +58,8 @@ export default function StudentDashboardPage() {
   const [tab, setTab] = useState<'courses' | 'schedule'>('courses');
   const [data, setData] = useState<StudentDashboardResponse | null>(null);
   const [schedule, setSchedule] = useState<ScheduleEvent[]>([]);
+  const [calendarConnected, setCalendarConnected] = useState(false);
+  const [syncingCal, setSyncingCal] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedCourse, setSelectedCourse] = useState<CourseBreakdownItem | null>(null);
@@ -79,14 +83,49 @@ export default function StudentDashboardPage() {
 
     Promise.all([
       apiFetch<StudentDashboardResponse>('/api/v1/student/dashboard'),
-      apiFetch<{ events: ScheduleEvent[] }>('/api/v1/student/schedule'),
+      apiFetch<{ calendarConnected: boolean; events: ScheduleEvent[] }>(
+        '/api/v1/student/schedule'
+      ),
     ])
       .then(([dash, sched]) => {
         setData(dash);
         setSchedule(sched.events);
+        setCalendarConnected(Boolean(sched.calendarConnected));
       })
       .catch((err) => setError(err.message));
   }, [user, loading, router]);
+
+  const syncStudentCalendar = async () => {
+    setError(null);
+    setSyncingCal(true);
+    try {
+      const res = await apiFetch<{ calendarConnected: boolean; events: ScheduleEvent[] }>(
+        '/api/v1/student/calendar/sync',
+        { method: 'POST' }
+      );
+      setSchedule(res.events);
+      setCalendarConnected(Boolean(res.calendarConnected));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Calendar sync failed');
+    } finally {
+      setSyncingCal(false);
+    }
+  };
+
+  const connectGoogleCalendar = async () => {
+    setError(null);
+    try {
+      const redirectUri = `${window.location.origin}/auth/callback`;
+      const res = await apiFetch<{ url: string }>(
+        `/api/v1/auth/google/url?includeCalendar=true&state=student&redirectUri=${encodeURIComponent(
+          redirectUri
+        )}`
+      );
+      window.location.href = res.url;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start Google Calendar auth');
+    }
+  };
 
   const openDetails = async (course: CourseBreakdownItem) => {
     setSelectedCourse(course);
@@ -185,28 +224,70 @@ export default function StudentDashboardPage() {
 
       {tab === 'schedule' && (
         <div>
-          <h2 className="text-xl font-bold tracking-tight text-slate-900">Class Schedule</h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold tracking-tight text-slate-900">
+                Timetable &amp; Google Calendar
+              </h2>
+              <p className="text-xs text-slate-500">
+                Includes batch classes and all upcoming schedules from your Google Calendar
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={syncingCal}
+              onClick={calendarConnected ? syncStudentCalendar : connectGoogleCalendar}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingCal ? 'animate-spin' : ''}`} />
+              {calendarConnected
+                ? syncingCal
+                  ? 'Syncing...'
+                  : 'Sync Google Calendar'
+                : 'Connect Google Calendar'}
+            </button>
+          </div>
           {schedule.length === 0 ? (
             <div className="mt-4 rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-              No synced classes yet.
+              {calendarConnected
+                ? 'No upcoming schedules found in your Google Calendar or batch classes.'
+                : 'Connect your Google Calendar above to sync all your schedules into the timetable.'}
             </div>
           ) : (
             <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {schedule.map((ev) => (
-                <div key={ev.id} className="rounded-xl border border-slate-200 bg-white p-4">
-                  <span className="rounded bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
-                    {ev.subjectCode}
-                  </span>
-                  <p className="mt-2 text-sm font-semibold text-slate-900">{ev.summary}</p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {new Date(ev.startTime).toLocaleString()}
-                  </p>
-                  <p className="mt-1 text-xs text-slate-600">
-                    {ev.classroomCode ? `Room ${ev.classroomCode}` : ev.location || 'Room TBD'} •{' '}
-                    {ev.teacherName || 'Faculty'}
-                  </p>
-                </div>
-              ))}
+              {schedule.map((ev) => {
+                const isClass = ev.source === 'faculty_class';
+                return (
+                  <div key={ev.id} className="rounded-xl border border-slate-200 bg-white p-4">
+                    <span
+                      className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                        isClass
+                          ? 'bg-blue-50 text-blue-700'
+                          : 'bg-indigo-50 text-indigo-700'
+                      }`}
+                    >
+                      {isClass ? ev.subjectCode || 'CLASS' : 'CALENDAR'}
+                    </span>
+                    <p className="mt-2 text-sm font-semibold text-slate-900">{ev.summary}</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      {ev.isAllDay
+                        ? `${new Date(ev.startTime).toLocaleDateString()} • All day`
+                        : `${new Date(ev.startTime).toLocaleString([], {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })}`}
+                    </p>
+                    {(ev.classroomCode || ev.location || ev.teacherName) && (
+                      <p className="mt-1 text-xs text-slate-600">
+                        {ev.classroomCode
+                          ? `Room ${ev.classroomCode}`
+                          : ev.location || 'Location not specified'}
+                        {ev.teacherName ? ` • ${ev.teacherName}` : ''}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

@@ -85,6 +85,8 @@ export const students = pgTable(
     alternativeVerificationMode: boolean('alternative_verification_mode').notNull().default(false),
     faceEnrolled: boolean('face_enrolled').notNull().default(false),
     faceEnrolledAt: timestamp('face_enrolled_at', { withTimezone: true }),
+    calendarConnected: boolean('calendar_connected').notNull().default(false),
+    lastCalendarSyncAt: timestamp('last_calendar_sync_at', { withTimezone: true }),
     verifiedAt: timestamp('verified_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -223,6 +225,31 @@ export const calendarEvents = pgTable(
   (table) => [
     uniqueIndex('calendar_events_teacher_google_idx').on(table.teacherId, table.googleEventId),
     index('calendar_events_start_idx').on(table.startTime),
+  ]
+);
+
+// --- 4b. Student Personal Google Calendar Events (Full Timetable) ---
+
+export const studentCalendarEvents = pgTable(
+  'student_calendar_events',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    studentId: uuid('student_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    googleEventId: text('google_event_id').notNull(),
+    summary: text('summary').notNull(),
+    description: text('description'),
+    location: text('location'),
+    startTime: timestamp('start_time', { withTimezone: true }).notNull(),
+    endTime: timestamp('end_time', { withTimezone: true }).notNull(),
+    isAllDay: boolean('is_all_day').notNull().default(false),
+    htmlLink: text('html_link'),
+    syncedAt: timestamp('synced_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('student_calendar_events_uidx').on(table.studentId, table.googleEventId),
+    index('student_calendar_events_start_idx').on(table.startTime),
   ]
 );
 

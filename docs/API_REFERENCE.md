@@ -43,7 +43,7 @@ Base URL: `https://api.attendance.nitishsingh.in/api/v1` (Local: `http://localho
 ## Student (`/student`, requires student JWT)
 - `GET /student/dashboard` — Course Breakdown attendance metrics (read-only).
 - `GET /student/subjects/:batchSubjectId/history` — Session-by-session subject history.
-- `GET /student/schedule` — Synced classes for student's batch.
+- `GET /student/schedule`, `POST /student/calendar/sync` — Unified timetable merging faculty batch classes and all upcoming events from the student's Google Calendar.
 - `GET /student/device`, `POST /student/device/register`, `POST /student/device/reset-request` — Device key management.
 - `POST /student/biometrics/enroll`, `POST /student/biometrics/withdraw` — Encrypted `yunet+sface-onnx` facial template enrollment (with Day-1 baseline anchor) & consent withdrawal.
 - `POST /student/attendance/submit` — (Mobile App only) Verify single-use challenge, mandatory GPS geofence + mock guard, Ed25519 device signature (binding frames + GPS), and execute either Photo Gallery proof or full ML pipeline.

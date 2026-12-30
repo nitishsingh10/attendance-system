@@ -4,7 +4,7 @@
  * - Mobile-Only Write APIs: Device key registration, facial enrollment, and cryptographic + biometric attendance submission
  */
 import express from 'express';
-import { eq, and, desc, asc, inArray, lte } from 'drizzle-orm';
+import { eq, and, desc, asc, inArray, gte, lte, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -20,8 +20,10 @@ import {
   attendanceRecords,
   attendanceEvidence,
   calendarEvents,
+  studentCalendarEvents,
   classrooms,
 } from '../db/schema.js';
+import { fetchGoogleCalendarEvents } from '../services/googleAuthService.js';
 import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
 import {
   normalizePublicKeyToPem,
@@ -291,45 +293,256 @@ router.get('/subjects/:batchSubjectId/history', async (req, res, next) => {
 });
 
 /**
+ * Syncs ALL upcoming & today's events from the student's Google Calendar (classes,
+ * labs, exams, deadlines, meetings, personal schedules) into `student_calendar_events`.
+ */
+async function syncStudentCalendarEvents(studentUserId) {
+  const windowStart = new Date(Date.now() - 24 * 3600 * 1000);
+  const windowEnd = new Date(Date.now() + 30 * 24 * 3600 * 1000);
+  const liveEvents = await fetchGoogleCalendarEvents(studentUserId, {
+    timeMin: windowStart.toISOString(),
+    timeMax: windowEnd.toISOString(),
+  });
+  const now = new Date();
+
+  await db.transaction(async (tx) => {
+    const seenIds = [];
+    for (const ev of liveEvents) {
+      seenIds.push(ev.googleEventId);
+      await tx
+        .insert(studentCalendarEvents)
+        .values({
+          studentId: studentUserId,
+          googleEventId: ev.googleEventId,
+          summary: ev.summary,
+          description: ev.description,
+          location: ev.location,
+          startTime: ev.startTime,
+          endTime: ev.endTime,
+          isAllDay: Boolean(ev.isAllDay),
+          htmlLink: ev.htmlLink || null,
+          syncedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: [studentCalendarEvents.studentId, studentCalendarEvents.googleEventId],
+          set: {
+            summary: ev.summary,
+            description: ev.description,
+            location: ev.location,
+            startTime: ev.startTime,
+            endTime: ev.endTime,
+            isAllDay: Boolean(ev.isAllDay),
+            htmlLink: ev.htmlLink || null,
+            syncedAt: now,
+          },
+        });
+    }
+
+    // Remove deleted/cancelled events within the synced window so timetable stays accurate
+    if (seenIds.length > 0) {
+      await tx
+        .delete(studentCalendarEvents)
+        .where(
+          and(
+            eq(studentCalendarEvents.studentId, studentUserId),
+            gte(studentCalendarEvents.startTime, windowStart),
+            lte(studentCalendarEvents.startTime, windowEnd),
+            notInArray(studentCalendarEvents.googleEventId, seenIds)
+          )
+        );
+    } else {
+      await tx
+        .delete(studentCalendarEvents)
+        .where(
+          and(
+            eq(studentCalendarEvents.studentId, studentUserId),
+            gte(studentCalendarEvents.startTime, windowStart),
+            lte(studentCalendarEvents.startTime, windowEnd)
+          )
+        );
+    }
+
+    await tx
+      .update(students)
+      .set({ calendarConnected: true, lastCalendarSyncAt: now, updatedAt: now })
+      .where(eq(students.userId, studentUserId));
+  });
+
+  return liveEvents.length;
+}
+
+/**
+ * Merges faculty-linked batch classes and the student's full personal Google Calendar
+ * schedule into one chronologically ordered timetable without dropping personal events.
+ */
+async function buildUnifiedStudentSchedule(studentUserId, batchId) {
+  const since = new Date(Date.now() - 24 * 3600 * 1000);
+
+  const allocations = batchId
+    ? await db
+        .select({ id: batchSubjects.id })
+        .from(batchSubjects)
+        .where(eq(batchSubjects.batchId, batchId))
+    : [];
+
+  const facultyEvents =
+    allocations.length > 0
+      ? await db
+          .select({
+            id: calendarEvents.id,
+            summary: calendarEvents.summary,
+            description: calendarEvents.description,
+            location: calendarEvents.location,
+            startTime: calendarEvents.startTime,
+            endTime: calendarEvents.endTime,
+            subjectCode: subjects.code,
+            subjectName: subjects.name,
+            teacherName: users.fullName,
+            classroomCode: classrooms.code,
+          })
+          .from(calendarEvents)
+          .innerJoin(batchSubjects, eq(calendarEvents.batchSubjectId, batchSubjects.id))
+          .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+          .leftJoin(users, eq(calendarEvents.teacherId, users.id))
+          .leftJoin(classrooms, eq(calendarEvents.classroomId, classrooms.id))
+          .where(
+            and(
+              inArray(
+                calendarEvents.batchSubjectId,
+                allocations.map((a) => a.id)
+              ),
+              gte(calendarEvents.startTime, since)
+            )
+          )
+          .orderBy(asc(calendarEvents.startTime))
+      : [];
+
+  const personalEvents = await db
+    .select({
+      id: studentCalendarEvents.id,
+      summary: studentCalendarEvents.summary,
+      description: studentCalendarEvents.description,
+      location: studentCalendarEvents.location,
+      startTime: studentCalendarEvents.startTime,
+      endTime: studentCalendarEvents.endTime,
+      isAllDay: studentCalendarEvents.isAllDay,
+      htmlLink: studentCalendarEvents.htmlLink,
+    })
+    .from(studentCalendarEvents)
+    .where(
+      and(
+        eq(studentCalendarEvents.studentId, studentUserId),
+        gte(studentCalendarEvents.startTime, since)
+      )
+    )
+    .orderBy(asc(studentCalendarEvents.startTime));
+
+  const seenFacultyKeys = new Set(
+    facultyEvents.map(
+      (ev) => `${ev.summary.trim().toLowerCase()}::${new Date(ev.startTime).getTime()}`
+    )
+  );
+
+  const merged = [
+    ...facultyEvents.map((ev) => ({
+      ...ev,
+      isAllDay: false,
+      htmlLink: null,
+      source: 'faculty_class',
+    })),
+    ...personalEvents
+      .filter(
+        (ev) =>
+          !seenFacultyKeys.has(
+            `${ev.summary.trim().toLowerCase()}::${new Date(ev.startTime).getTime()}`
+          )
+      )
+      .map((ev) => ({
+        ...ev,
+        subjectCode: 'CALENDAR',
+        subjectName: null,
+        teacherName: null,
+        classroomCode: null,
+        source: 'student_calendar',
+      })),
+  ].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
+
+  return merged;
+}
+
+/**
  * GET /api/v1/student/schedule
- * Upcoming classes synced from teachers' Google Calendars linked to the student's batch.
+ * Unified timetable combining faculty batch classes and ALL events from the student's Google Calendar.
  */
 router.get('/schedule', async (req, res, next) => {
+  try {
+    let studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    if (!studentRow) {
+      return res.json({ calendarConnected: false, lastSyncedAt: null, events: [] });
+    }
+
+    // Auto-sync personal Google Calendar silently if connected and >10 min stale
+    if (
+      studentRow.calendarConnected &&
+      (!studentRow.lastCalendarSyncAt ||
+        Date.now() - new Date(studentRow.lastCalendarSyncAt).getTime() > 10 * 60 * 1000)
+    ) {
+      try {
+        await syncStudentCalendarEvents(req.user.id);
+        studentRow = await db.query.students.findFirst({
+          where: eq(students.userId, req.user.id),
+        });
+      } catch {
+        // Return cached + faculty timetable gracefully if Google token needs re-auth
+      }
+    }
+
+    const events = await buildUnifiedStudentSchedule(req.user.id, studentRow.batchId);
+    res.json({
+      calendarConnected: Boolean(studentRow.calendarConnected),
+      lastSyncedAt: studentRow.lastCalendarSyncAt,
+      events,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/v1/student/calendar/sync
+ * Explicitly refreshes all events from the student's connected Google Calendar.
+ */
+router.post('/calendar/sync', async (req, res, next) => {
   try {
     const studentRow = await db.query.students.findFirst({
       where: eq(students.userId, req.user.id),
     });
-    if (!studentRow) return res.json({ events: [] });
+    if (!studentRow) return res.status(404).json({ error: 'Student profile not found' });
 
-    const allocations = await db
-      .select({ id: batchSubjects.id })
-      .from(batchSubjects)
-      .where(eq(batchSubjects.batchId, studentRow.batchId));
+    const syncedCount = await syncStudentCalendarEvents(req.user.id);
+    const updatedStudent = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    const events = await buildUnifiedStudentSchedule(req.user.id, studentRow.batchId);
 
-    if (allocations.length === 0) return res.json({ events: [] });
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'student',
+      action: 'STUDENT_CALENDAR_SYNCED',
+      entityType: 'student_calendar',
+      entityId: req.user.id,
+      metadata: { syncedCount },
+      req,
+    });
 
-    const ids = allocations.map((a) => a.id);
-    const events = await db
-      .select({
-        id: calendarEvents.id,
-        summary: calendarEvents.summary,
-        location: calendarEvents.location,
-        startTime: calendarEvents.startTime,
-        endTime: calendarEvents.endTime,
-        subjectCode: subjects.code,
-        subjectName: subjects.name,
-        teacherName: users.fullName,
-        classroomCode: classrooms.code,
-      })
-      .from(calendarEvents)
-      .innerJoin(batchSubjects, eq(calendarEvents.batchSubjectId, batchSubjects.id))
-      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
-      .leftJoin(users, eq(calendarEvents.teacherId, users.id))
-      .leftJoin(classrooms, eq(calendarEvents.classroomId, classrooms.id))
-      .where(inArray(calendarEvents.batchSubjectId, ids))
-      .orderBy(asc(calendarEvents.startTime));
-
-    res.json({ events });
+    res.json({
+      calendarConnected: true,
+      syncedCount,
+      lastSyncedAt: updatedStudent?.lastCalendarSyncAt || new Date(),
+      events,
+    });
   } catch (err) {
     next(err);
   }

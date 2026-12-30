@@ -8,7 +8,7 @@ import express from 'express';
 import { eq, asc } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
-import { users, students, teachers, batches, devices } from '../db/schema.js';
+import { users, students, teachers, batches, devices, oauthTokens } from '../db/schema.js';
 import {
   verifyGoogleIdToken,
   resolveRoleFromEmail,
@@ -349,10 +349,11 @@ router.get('/google/mobile-start', (req, res, next) => {
     if (!isValidMobileReturnUrl(returnUrl)) {
       return res.status(400).json({ error: 'Invalid mobile returnUrl scheme.' });
     }
+    const includeCalendar = req.query.includeCalendar !== 'false';
     const callbackUri = `${env.PUBLIC_API_URL.replace(/\/$/, '')}/api/v1/auth/google/mobile-callback`;
     const state = signMobileState(returnUrl);
     const googleUrl = buildGoogleAuthUrl({
-      includeCalendarScope: false,
+      includeCalendarScope: includeCalendar,
       state,
       redirectUri: callbackUri,
     });
@@ -478,6 +479,11 @@ router.post('/student/register', authenticate, requireRole('student'), async (re
         where: eq(students.userId, req.user.id),
       });
 
+      const existingToken = await tx.query.oauthTokens.findFirst({
+        where: eq(oauthTokens.userId, req.user.id),
+      });
+      const hasCalScope = Boolean((existingToken?.scope || '').includes('calendar'));
+
       const studentValues = {
         userId: req.user.id,
         rollNumber: body.rollNumber.toUpperCase(),
@@ -486,6 +492,7 @@ router.post('/student/register', authenticate, requireRole('student'), async (re
         biometricConsentGiven: body.biometricConsentGiven,
         biometricConsentAt: body.biometricConsentGiven ? now : null,
         alternativeVerificationMode: body.alternativeVerificationMode,
+        calendarConnected: existingStudent?.calendarConnected || hasCalScope,
         verifiedAt: now,
         updatedAt: now,
       };

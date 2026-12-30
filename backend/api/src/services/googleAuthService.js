@@ -10,7 +10,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { eq } from 'drizzle-orm';
 import { env, getAllowedGoogleClientIds } from '../config/env.js';
 import { db } from '../db/index.js';
-import { oauthTokens, teachers } from '../db/schema.js';
+import { oauthTokens, teachers, students } from '../db/schema.js';
 import { encryptAESGCM, decryptAESGCM } from './cryptoService.js';
 
 function createOAuthClient(redirectUri = env.GOOGLE_REDIRECT_URI) {
@@ -182,14 +182,18 @@ export async function storeEncryptedOAuthTokens(userId, tokens) {
       .update(teachers)
       .set({ calendarConnected: true, updatedAt: new Date() })
       .where(eq(teachers.userId, userId));
+    await db
+      .update(students)
+      .set({ calendarConnected: true, updatedAt: new Date() })
+      .where(eq(students.userId, userId));
   }
 }
 
 /**
- * Fetches live upcoming & current-day events from the teacher's primary Google Calendar.
+ * Fetches live events from a user's primary Google Calendar (shared by Faculty & Students).
  * Automatically refreshes expired access tokens using the stored encrypted refresh token.
  */
-export async function fetchTeacherGoogleCalendarEvents(userId, { timeMin, timeMax } = {}) {
+export async function fetchGoogleCalendarEvents(userId, { timeMin, timeMax } = {}) {
   const tokenRow = await db.query.oauthTokens.findFirst({
     where: eq(oauthTokens.userId, userId),
   });
@@ -227,14 +231,14 @@ export async function fetchTeacherGoogleCalendarEvents(userId, { timeMin, timeMa
   }
 
   const startIso = timeMin || new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-  const endIso = timeMax || new Date(Date.now() + 14 * 24 * 3600 * 1000).toISOString();
+  const endIso = timeMax || new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
 
   const url = new URL('https://www.googleapis.com/calendar/v3/calendars/primary/events');
   url.searchParams.set('singleEvents', 'true');
   url.searchParams.set('orderBy', 'startTime');
   url.searchParams.set('timeMin', startIso);
   url.searchParams.set('timeMax', endIso);
-  url.searchParams.set('maxResults', '100');
+  url.searchParams.set('maxResults', '250');
 
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -252,10 +256,16 @@ export async function fetchTeacherGoogleCalendarEvents(userId, { timeMin, timeMa
     .filter((item) => item.status !== 'cancelled' && (item.start?.dateTime || item.start?.date))
     .map((item) => ({
       googleEventId: item.id,
-      summary: item.summary || 'Untitled Class',
+      summary: item.summary || 'Untitled Event',
       description: item.description || null,
       location: item.location || null,
+      isAllDay: Boolean(item.start?.date && !item.start?.dateTime),
+      htmlLink: item.htmlLink || null,
       startTime: new Date(item.start.dateTime || item.start.date),
-      endTime: new Date(item.end?.dateTime || item.end?.date || item.start.dateTime || item.start.date),
+      endTime: new Date(
+        item.end?.dateTime || item.end?.date || item.start.dateTime || item.start.date
+      ),
     }));
 }
+
+export const fetchTeacherGoogleCalendarEvents = fetchGoogleCalendarEvents;
