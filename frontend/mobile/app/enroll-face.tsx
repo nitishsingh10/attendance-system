@@ -13,6 +13,11 @@ import { usePreventScreenCapture } from 'expo-screen-capture';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { Colors } from '@/theme/colors';
+import {
+  CameraControlsOverlay,
+  LENS_WIDE,
+  PinchZoomContainer,
+} from '@/components/CameraControlsOverlay';
 import { mobileFetch } from '@/services/api';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
@@ -24,6 +29,10 @@ export default function EnrollFaceScreen() {
   const { refresh } = useMobileAuth();
   const router = useRouter();
   const [capturing, setCapturing] = useState(false);
+  const [zoom, setZoom] = useState(0);
+  const [selectedLens, setSelectedLens] = useState(LENS_WIDE);
+  const [facing, setFacing] = useState<'front' | 'back'>('front');
+  const [availableLenses, setAvailableLenses] = useState<string[]>([]);
 
   const captureAndEnroll = async () => {
     if (!cameraRef.current) return;
@@ -95,15 +104,37 @@ export default function EnrollFaceScreen() {
       </View>
 
       <View style={styles.cameraWrap}>
-        <CameraView ref={cameraRef} style={styles.camera} facing="front" />
+        <PinchZoomContainer zoom={zoom} onChangeZoom={setZoom}>
+          <CameraView
+            ref={cameraRef}
+            style={styles.camera}
+            facing={facing}
+            zoom={zoom}
+            selectedLens={selectedLens}
+            onAvailableLensesChanged={(e) => setAvailableLenses(e.lenses || [])}
+          />
+        </PinchZoomContainer>
         <View style={styles.overlay} pointerEvents="none">
           <View style={styles.ovalGuide} />
           {capturing && (
-            <View style={styles.captureBadge}>
+            <View style={[styles.captureBadge, { bottom: 64 }]}>
               <Text style={styles.captureText}>Scanning face...</Text>
             </View>
           )}
         </View>
+        <CameraControlsOverlay
+          zoom={zoom}
+          onChangeZoom={setZoom}
+          selectedLens={selectedLens}
+          availableLenses={availableLenses}
+          onSelectLens={setSelectedLens}
+          facing={facing}
+          onFlipCamera={() => {
+            setFacing((prev) => (prev === 'front' ? 'back' : 'front'));
+            setSelectedLens(LENS_WIDE);
+            setZoom(0);
+          }}
+        />
       </View>
 
       <View style={styles.footer}>

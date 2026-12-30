@@ -14,6 +14,11 @@ import { usePreventScreenCapture } from 'expo-screen-capture';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { Colors } from '@/theme/colors';
+import {
+  CameraControlsOverlay,
+  LENS_WIDE,
+  PinchZoomContainer,
+} from '@/components/CameraControlsOverlay';
 import { mobileFetch } from '@/services/api';
 import {
   computeFramesHash,
@@ -94,6 +99,12 @@ export default function MarkAttendanceScreen() {
   const [syncingQr, setSyncingQr] = useState(false);
   const [waitingAudio, setWaitingAudio] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [scanZoom, setScanZoom] = useState(0);
+  const [scanLens, setScanLens] = useState(LENS_WIDE);
+  const [captureZoom, setCaptureZoom] = useState(0);
+  const [captureLens, setCaptureLens] = useState(LENS_WIDE);
+  const [captureFacing, setCaptureFacing] = useState<'front' | 'back'>('front');
+  const [availableLenses, setAvailableLenses] = useState<string[]>([]);
   const [challengeData, setChallengeData] = useState<ChallengePayload | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<SubmissionResult['record'] | null>(null);
@@ -457,13 +468,18 @@ export default function MarkAttendanceScreen() {
           </View>
 
           <View style={styles.cameraWrap}>
-            <CameraView
-              style={styles.camera}
-              facing="back"
-              enableTorch={torchOn}
-              barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-              onBarcodeScanned={handleBarcodeScanned}
-            />
+            <PinchZoomContainer zoom={scanZoom} onChangeZoom={setScanZoom}>
+              <CameraView
+                style={styles.camera}
+                facing="back"
+                enableTorch={torchOn}
+                zoom={scanZoom}
+                selectedLens={scanLens}
+                onAvailableLensesChanged={(e) => setAvailableLenses(e.lenses || [])}
+                barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
+                onBarcodeScanned={handleBarcodeScanned}
+              />
+            </PinchZoomContainer>
             <View style={styles.viewfinderOverlay} pointerEvents="none">
               <View style={styles.qrFrame}>
                 <View style={[styles.corner, styles.tl]} />
@@ -472,13 +488,21 @@ export default function MarkAttendanceScreen() {
                 <View style={[styles.corner, styles.br]} />
               </View>
               {(syncingQr || waitingAudio) && (
-                <View style={styles.phasePill}>
+                <View style={[styles.phasePill, { bottom: 64 }]}>
                   <Text style={styles.phaseText}>
                     {waitingAudio ? 'Listening for classroom beacon...' : 'Syncing live QR...'}
                   </Text>
                 </View>
               )}
             </View>
+            <CameraControlsOverlay
+              zoom={scanZoom}
+              onChangeZoom={setScanZoom}
+              selectedLens={scanLens}
+              availableLenses={availableLenses}
+              onSelectLens={setScanLens}
+              facing="back"
+            />
           </View>
 
           <TouchableOpacity style={styles.cancelBtn} onPress={() => router.back()}>
@@ -509,17 +533,39 @@ export default function MarkAttendanceScreen() {
           </View>
 
           <View style={styles.cameraWrap}>
-            <CameraView ref={cameraRef} style={styles.camera} facing="front" />
+            <PinchZoomContainer zoom={captureZoom} onChangeZoom={setCaptureZoom}>
+              <CameraView
+                ref={cameraRef}
+                style={styles.camera}
+                facing={captureFacing}
+                zoom={captureZoom}
+                selectedLens={captureLens}
+                onAvailableLensesChanged={(e) => setAvailableLenses(e.lenses || [])}
+              />
+            </PinchZoomContainer>
             <View style={styles.viewfinderOverlay} pointerEvents="none">
               <View style={styles.ovalGuide} />
               {submitting && (
-                <View style={styles.phasePill}>
+                <View style={[styles.phasePill, { bottom: 64 }]}>
                   <Text style={styles.phaseText}>
                     {mlSettings.mlVerificationEnabled ? 'Verifying live...' : 'Saving photo...'}
                   </Text>
                 </View>
               )}
             </View>
+            <CameraControlsOverlay
+              zoom={captureZoom}
+              onChangeZoom={setCaptureZoom}
+              selectedLens={captureLens}
+              availableLenses={availableLenses}
+              onSelectLens={setCaptureLens}
+              facing={captureFacing}
+              onFlipCamera={() => {
+                setCaptureFacing((prev) => (prev === 'front' ? 'back' : 'front'));
+                setCaptureLens(LENS_WIDE);
+                setCaptureZoom(0);
+              }}
+            />
           </View>
 
           <View style={styles.footer}>
