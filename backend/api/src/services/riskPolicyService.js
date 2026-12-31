@@ -124,9 +124,9 @@ export function evaluateVerificationPolicy({
     }
   }
 
-  // Evaluate Classroom Environment (contextual evidence, not conclusive proof)
+  // Evaluate Classroom Environment (contextual evidence, fail closed when unconfigured)
   const envScore = Number(environment.confidence ?? 0);
-  let envPassed = true;
+  let envPassed = false;
   if (hasClassroomReference) {
     envPassed = envScore >= t.ENV_CONTEXT_MATCH;
     if (!envPassed) {

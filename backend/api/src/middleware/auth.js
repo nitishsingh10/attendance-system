@@ -37,9 +37,10 @@ export function getCookieValue(req, name) {
  */
 export function extractAuthToken(req) {
   const authHeader = req.headers?.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
+  if (typeof authHeader === 'string' && authHeader.trim().length > 0) {
+    if (!authHeader.startsWith('Bearer ')) return null;
     const bearer = authHeader.slice('Bearer '.length).trim();
-    if (bearer) return bearer;
+    return bearer || null;
   }
   return getCookieValue(req, SESSION_COOKIE_NAME);
 }
@@ -49,14 +50,14 @@ export function extractAuthToken(req) {
  */
 export async function authenticate(req, res, next) {
   const authHeader = req.headers?.authorization;
-  const hasBearer = Boolean(authHeader && authHeader.startsWith('Bearer '));
+  const hasAuthHeader = typeof authHeader === 'string' && authHeader.trim().length > 0;
   const token = extractAuthToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
   // CSRF guard for cookie-authenticated mutations
-  if (!hasBearer && !SAFE_HTTP_METHODS.has(req.method)) {
+  if (!hasAuthHeader && !SAFE_HTTP_METHODS.has(req.method)) {
     if (req.headers['x-requested-with'] !== 'pw-web') {
       return res.status(403).json({ error: 'CSRF protection: missing required request header.' });
     }

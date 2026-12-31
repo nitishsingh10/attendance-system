@@ -142,6 +142,7 @@ export async function processFacultyFeedback({
   session,
   facultyDecision,
   facultyId,
+  confirmInClassroom = false,
 }) {
   try {
     const settings = await getSystemSettings();
@@ -267,8 +268,8 @@ export async function processFacultyFeedback({
           }
         }
 
-        // 2. Continual Classroom Environment Enrichment (face-masked descriptor only)
-        if (session?.classroomId) {
+        // 2. Continual Classroom Environment Enrichment (explicitly opted-in by faculty only)
+        if (confirmInClassroom && session?.classroomId) {
           try {
             const [adaptiveCountRow] = await db
               .select({ count: sql`count(*)::int` })

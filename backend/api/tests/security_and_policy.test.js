@@ -43,12 +43,14 @@ import {
   validateUploadedImageBase64,
   createThumbnailBase64,
 } from '../src/services/imageValidationService.js';
+import { extractAuthToken, SESSION_COOKIE_NAME } from '../src/middleware/auth.js';
+import { verifyNativeAppAttestation } from '../src/services/attestationService.js';
+import { env, isOriginAllowed } from '../src/config/env.js';
 import sharp from 'sharp';
 
 test.after(async () => {
   await redis.quit();
 });
-import { env } from '../src/config/env.js';
 
 test('AES-256-GCM encrypts and decrypts biometric vectors with tag integrity', () => {
   const embedding = JSON.stringify([0.123, -0.456, 0.789]);
@@ -536,4 +538,60 @@ test('Geofence allows null location only when geofenceRequired is disabled', () 
   });
   assert.equal(rejectedWhenEnabled.ok, false);
   assert.equal(rejectedWhenEnabled.code, 'LOCATION_REQUIRED');
+});
+
+test('Empty/malformed Authorization header never falls back to session cookie (CSRF guard)', () => {
+  const cookieHeader = `${SESSION_COOKIE_NAME}=secret-cookie-jwt`;
+  assert.equal(
+    extractAuthToken({ headers: { authorization: 'Bearer ', cookie: cookieHeader } }),
+    null
+  );
+  assert.equal(
+    extractAuthToken({ headers: { authorization: 'Basic abc', cookie: cookieHeader } }),
+    null
+  );
+  assert.equal(
+    extractAuthToken({ headers: { authorization: 'Bearer valid.jwt.tok', cookie: cookieHeader } }),
+    'valid.jwt.tok'
+  );
+  assert.equal(extractAuthToken({ headers: { cookie: cookieHeader } }), 'secret-cookie-jwt');
+});
+
+test('CORS origin wildcard restricts matching strictly to single DNS label characters', () => {
+  assert.equal(isOriginAllowed('https://preview-123.vercel.app', 'https://*.vercel.app'), true);
+  assert.equal(
+    isOriginAllowed('https://evil.com/x.vercel.app', 'https://*.vercel.app'),
+    false
+  );
+  assert.equal(
+    isOriginAllowed('https://a.b.vercel.app', 'https://*.vercel.app'),
+    false
+  );
+});
+
+test('Missing classroom reference flags instead of auto-approving in policy engine', () => {
+  const missingRoom = evaluateVerificationPolicy({
+    qrValid: true,
+    deviceSignatureValid: true,
+    hasClassroomReference: false,
+    mlResult: {
+      face: { face_detected: true, matched: true, confidence: 0.90 },
+      liveness: { passed: true, score: 0.90, flags: [] },
+      environment: { evaluated: false, matched: false, confidence: 0 },
+    },
+  });
+  assert.equal(missingRoom.decision, 'flagged');
+  assert.ok(missingRoom.riskFlags.includes('classroom_reference_not_configured'));
+});
+
+test('iOS App Attest stub fails closed even if payload contains fake bytes', async () => {
+  const res = await verifyNativeAppAttestation({
+    platform: 'ios',
+    attestationToken: Buffer.alloc(64, 0x41).toString('base64'),
+  });
+  if (res.configured) {
+    assert.equal(res.ok, false);
+  } else {
+    assert.equal(res.status, 'attestation_unconfigured');
+  }
 });

@@ -121,6 +121,24 @@ export const env = parsed.data;
  * @returns {string[]}
  */
 // it is used to validate the `aud` claim in Google ID tokens, ensuring that only tokens issued for the configured client IDs are accepted.
+export function isOriginAllowed(origin, originList = env.APP_ORIGIN) {
+  if (!origin || typeof origin !== 'string') return false;
+  const patterns = originList
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  return patterns.some((pattern) => {
+    if (pattern === '*') return true;
+    if (pattern.includes('*')) {
+      const regex = new RegExp(
+        `^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[A-Za-z0-9-]+')}$`
+      );
+      return regex.test(origin);
+    }
+    return pattern === origin;
+  });
+}
+
 export function getAllowedGoogleClientIds() {
   const ids = [env.GOOGLE_CLIENT_ID, ...env.GOOGLE_EXTRA_CLIENT_IDS.split(',')]
     .map((id) => id.trim())

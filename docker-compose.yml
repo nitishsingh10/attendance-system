@@ -19,10 +19,11 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-redis_dev_password}"]
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-redis_dev_password}\" ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -34,6 +35,7 @@ services:
     env_file:
       - ./backend/ml-service/.env
     environment:
+      ML_ENV: development
       ML_HOST: 0.0.0.0
       ML_PORT: 8000
     volumes:
@@ -55,8 +57,9 @@ services:
     env_file:
       - ./backend/api/.env
     environment:
+      NODE_ENV: development
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres_change_me}@postgres:5432/pw_attendance_db
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: redis://:${REDIS_PASSWORD:-redis_dev_password}@redis:6379
       ML_SERVICE_URL: http://ml-service:8000
     ports:
       - "127.0.0.1:4000:4000"

@@ -26,7 +26,7 @@ import {
 import { storeMobileAuthCode, consumeMobileAuthCode } from '../services/redisService.js';
 import { logAudit } from '../services/auditService.js';
 import { getSystemSettings } from '../services/systemSettingsService.js';
-import { env, getAllowedGoogleClientIds } from '../config/env.js';
+import { env, getAllowedGoogleClientIds, isOriginAllowed } from '../config/env.js';
 
 const router = express.Router();
 const OAUTH_STATE_COOKIE = 'pw_oauth_state';
@@ -288,12 +288,34 @@ router.get('/config', async (_req, res, next) => {
   }
 });
 
+function validateWebRedirectUri(rawRedirect) {
+  if (!rawRedirect) return undefined;
+  let parsed;
+  try {
+    parsed = new URL(rawRedirect);
+  } catch {
+    return null;
+  }
+  if (
+    parsed.pathname !== '/auth/callback' ||
+    (!isOriginAllowed(parsed.origin) && rawRedirect !== env.GOOGLE_REDIRECT_URI)
+  ) {
+    return null;
+  }
+  return rawRedirect;
+}
+
 /**
  * POST /api/v1/auth/google/id-token
  * Authenticates via a Google Sign-In ID token (used by Web GSI button & React Native Google Sign-In).
  */
 router.post('/google/id-token', async (req, res, next) => {
   try {
+    const clientType = req.headers['x-client-platform'] === 'mobile-app' ? 'mobile' : 'web';
+    if (clientType === 'web' && req.headers['x-requested-with'] !== 'pw-web') {
+      return res.status(403).json({ error: 'CSRF protection: missing required request header.' });
+    }
+
     const body = z
       .object({
         idToken: z.string().min(10),
@@ -301,13 +323,19 @@ router.post('/google/id-token', async (req, res, next) => {
       })
       .parse(req.body);
     const profile = await verifyGoogleIdToken(body.idToken);
-    const clientType = req.headers['x-client-platform'] === 'mobile-app' ? 'mobile' : 'web';
     const result = await handleVerifiedGoogleProfile({
       profile,
       req,
       roleHint: body.roleHint || null,
       clientType,
     });
+
+    if (clientType === 'mobile' && result.user.role !== 'student') {
+      return res.status(403).json({
+        error: 'Mobile app login is exclusively for @pwioi.com students.',
+      });
+    }
+
     if (clientType === 'web') {
       setWebSessionCookie(res, result.token);
       return res.json({ user: result.user, requiresRegistration: result.requiresRegistration });
@@ -332,7 +360,12 @@ router.get('/google/url', (req, res, next) => {
         : req.query.roleHint === 'student' || req.query.state === 'student'
           ? 'student'
           : null;
-    const redirectUri = typeof req.query.redirectUri === 'string' ? req.query.redirectUri : undefined;
+    const rawRedirect =
+      typeof req.query.redirectUri === 'string' ? req.query.redirectUri.trim() : undefined;
+    const redirectUri = rawRedirect ? validateWebRedirectUri(rawRedirect) : undefined;
+    if (redirectUri === null) {
+      return res.status(400).json({ error: 'Invalid redirectUri origin or path.' });
+    }
     const csrfNonce = crypto.randomBytes(24).toString('base64url');
     const state = signWebState({ roleHint: rawRoleHint, nonce: csrfNonce });
 
@@ -378,7 +411,14 @@ router.post('/google/code', async (req, res, next) => {
       return res.status(403).json({ error: 'Invalid or expired OAuth CSRF state. Please retry sign-in.' });
     }
 
-    const { profile, tokens } = await exchangeGoogleCode(body.code, body.redirectUri);
+    const validatedRedirectUri = body.redirectUri
+      ? validateWebRedirectUri(body.redirectUri)
+      : undefined;
+    if (validatedRedirectUri === null) {
+      return res.status(400).json({ error: 'Invalid redirectUri origin or path.' });
+    }
+
+    const { profile, tokens } = await exchangeGoogleCode(body.code, validatedRedirectUri);
     const result = await handleVerifiedGoogleProfile({
       profile,
       oauthTokensPayload: tokens,

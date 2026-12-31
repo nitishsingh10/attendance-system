@@ -73,10 +73,12 @@ export async function mobileFetch<T>(path: string, options: RequestInit = {}): P
       status?: number;
       code?: string;
       retryRequired?: boolean;
+      nextChallenge?: unknown;
     };
     err.status = res.status;
     err.code = data.code;
     err.retryRequired = Boolean(data.retryRequired);
+    err.nextChallenge = data.nextChallenge;
     throw err;
   }
 

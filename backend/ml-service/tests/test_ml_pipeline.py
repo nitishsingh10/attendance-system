@@ -148,7 +148,45 @@ def test_liveness_enforces_active_challenge_even_with_multiple_frames():
     )
     assert res["challenge_verified"] is False
     assert res["passed"] is False
-    assert "active_challenge_not_observed:turn_left" in res["flags"]
+    assert "active_challenge_landmarks_missing:turn_left" in res["flags"]
+
+
+def test_liveness_rejects_flat_2d_photo_shifted_horizontally():
+    rng = np.random.default_rng(11)
+    f1 = rng.integers(40, 210, (240, 240, 3), dtype=np.uint8)
+    f2 = rng.integers(40, 210, (240, 240, 3), dtype=np.uint8)
+    # Simulate 2D translated landmarks (eyes + nose shift equally -> identical yaw ratio)
+    r1 = np.array([40, 40, 100, 100, 70, 80, 110, 80, 90, 95, 75, 115, 105, 115, 0.99], dtype=np.float32)
+    r2 = r1.copy()
+    r2[0] += 18
+    r2[4] += 18
+    r2[6] += 18
+    r2[8] += 18
+    res = liveness_service.analyze(
+        [f1, f2],
+        [[40, 40, 100, 100], [58, 40, 100, 100]],
+        challenge="turn_left",
+        raw_faces=[r1, r2],
+    )
+    assert res["challenge_verified"] is False
+    assert any("flat_or_no_yaw" in f for f in res["flags"])
+
+
+def test_liveness_accepts_3d_yaw_parallax_with_landmark_shift():
+    rng = np.random.default_rng(13)
+    f1 = rng.integers(40, 210, (260, 260, 3), dtype=np.uint8)
+    f2 = np.clip(f1.astype(np.int16) + 8, 0, 255).astype(np.uint8)
+    # Simulate genuine 3D head turn: nose moves disproportionately toward one eye
+    r1 = np.array([50, 50, 140, 140, 90, 95, 150, 95, 120, 115, 98, 145, 142, 145, 0.99], dtype=np.float32)
+    r2 = r1.copy()
+    r2[8] = 104  # Nose shifts closer to eye -> clear yaw parallax (>0.08)
+    res = liveness_service.analyze(
+        [f1, f2],
+        [[50, 50, 140, 140], [50, 50, 140, 140]],
+        challenge="turn_left",
+        raw_faces=[r1, r2],
+    )
+    assert res["challenge_verified"] is True
 
 
 def test_image_decoder_rejects_non_image_zero_bytes():

@@ -355,7 +355,10 @@ router.get('/sessions', async (req, res, next) => {
  */
 router.get('/review-queue', async (req, res, next) => {
   try {
-    const statusFilter = typeof req.query.status === 'string' ? req.query.status : 'flagged';
+    const statusFilter = z
+      .enum(['pending', 'flagged', 'approved', 'rejected', 'all'])
+      .default('flagged')
+      .parse(req.query.status);
 
     const teacherSessions = await db
       .select({ id: attendanceSessions.id })
@@ -493,6 +496,7 @@ router.post('/attendance/:recordId/review', async (req, res, next) => {
       .object({
         decision: z.enum(['approved', 'rejected']),
         reviewNotes: z.string().max(500).optional().nullable(),
+        confirmInClassroom: z.boolean().optional().default(false),
       })
       .parse(req.body);
 
@@ -535,6 +539,7 @@ router.post('/attendance/:recordId/review', async (req, res, next) => {
       session,
       facultyDecision: body.decision,
       facultyId: req.user.id,
+      confirmInClassroom: body.confirmInClassroom,
     });
 
     res.json({ record: updated, rlFeedback: rlResult });

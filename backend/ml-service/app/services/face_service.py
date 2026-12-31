@@ -30,6 +30,8 @@ class FaceRecognitionService:
         self._yunet_path = settings.models_dir / YUNET_FILENAME
         self._sface_path = settings.models_dir / SFACE_FILENAME
         self._sface_recognizer = None
+        self._detectors: dict[tuple[int, int], tuple[cv2.FaceDetectorYN, threading.Lock]] = {}
+        self._detectors_lock = threading.Lock()
         self._load_models()
 
     def _load_models(self) -> None:
@@ -40,6 +42,20 @@ class FaceRecognitionService:
                 )
             except Exception:
                 self._sface_recognizer = None
+
+    def _get_detector(self, w: int, h: int) -> tuple[cv2.FaceDetectorYN, threading.Lock]:
+        key = (w, h)
+        with self._detectors_lock:
+            if key not in self._detectors:
+                det = cv2.FaceDetectorYN.create(
+                    str(self._yunet_path),
+                    "",
+                    (w, h),
+                    score_threshold=YUNET_SCORE_THRESHOLD,
+                    nms_threshold=0.3,
+                )
+                self._detectors[key] = (det, threading.Lock())
+            return self._detectors[key]
 
     @property
     def models_ready(self) -> bool:
@@ -62,14 +78,9 @@ class FaceRecognitionService:
         self._require_models()
         h, w = image.shape[:2]
 
-        detector = cv2.FaceDetectorYN.create(
-            str(self._yunet_path),
-            "",
-            (w, h),
-            score_threshold=YUNET_SCORE_THRESHOLD,
-            nms_threshold=0.3,
-        )
-        _, faces = detector.detect(image)
+        detector, det_lock = self._get_detector(w, h)
+        with det_lock:
+            _, faces = detector.detect(image)
         if faces is None or len(faces) == 0:
             return None
 

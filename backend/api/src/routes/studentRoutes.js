@@ -36,6 +36,7 @@ import {
 import { validateUploadedImageBase64 } from '../services/imageValidationService.js';
 import { verifyNativeAppAttestation } from '../services/attestationService.js';
 import {
+  issueAttendanceChallenge,
   consumeAndVerifyChallenge,
   claimFreshFrameHash,
   isSessionAttemptLocked,
@@ -255,6 +256,18 @@ router.get('/subjects/:batchSubjectId/history', async (req, res, next) => {
     if (!allocation[0] || allocation[0].batchId !== studentRow?.batchId) {
       return res.status(404).json({ error: 'Subject not found for your batch' });
     }
+
+    // Auto-close any elapsed active sessions for this subject so history matches dashboard
+    await db
+      .update(attendanceSessions)
+      .set({ status: 'ended', endedAt: attendanceSessions.expiresAt })
+      .where(
+        and(
+          eq(attendanceSessions.batchSubjectId, batchSubjectId),
+          eq(attendanceSessions.status, 'active'),
+          lte(attendanceSessions.expiresAt, new Date())
+        )
+      );
 
     const sessions = await db
       .select({
@@ -934,6 +947,7 @@ router.post('/biometrics/withdraw', async (req, res, next) => {
 async function saveAttendanceRecordWithEvidence({
   recordValues,
   primaryFrameBase64,
+  primaryMimeType = 'image/jpeg',
   evidenceExpiresAt,
 }) {
   return db.transaction(async (tx) => {
@@ -949,7 +963,7 @@ async function saveAttendanceRecordWithEvidence({
         encryptedImage: encryptedImg.ciphertext,
         iv: encryptedImg.iv,
         authTag: encryptedImg.authTag,
-        mimeType: 'image/jpeg',
+        mimeType: primaryMimeType,
         expiresAt: evidenceExpiresAt,
       });
 
@@ -1222,10 +1236,22 @@ router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
       challengeResult.challenge.ultrasonicConfidence ?? null;
 
     // C2 / H5: Decode & verify every uploaded frame via sharp before storing or sending to ML
-    for (const frameB64 of body.framesBase64) {
-      const check = await validateUploadedImageBase64(frameB64);
+    let primaryMimeType = 'image/jpeg';
+    for (let i = 0; i < body.framesBase64.length; i += 1) {
+      const check = await validateUploadedImageBase64(body.framesBase64[i]);
       if (!check.ok) {
         return res.status(400).json({ error: 'Invalid photo' });
+      }
+      if (i === 0) {
+        const fmt = check.meta?.format;
+        primaryMimeType =
+          fmt === 'png'
+            ? 'image/png'
+            : fmt === 'webp'
+              ? 'image/webp'
+              : fmt === 'heif'
+                ? 'image/heif'
+                : 'image/jpeg';
       }
     }
 
@@ -1264,6 +1290,7 @@ router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
           evidenceExpiresAt,
         },
         primaryFrameBase64: body.framesBase64[0],
+        primaryMimeType,
         evidenceExpiresAt,
       });
 
@@ -1324,6 +1351,7 @@ router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
             evidenceExpiresAt,
           },
           primaryFrameBase64: body.framesBase64[0],
+          primaryMimeType,
           evidenceExpiresAt,
         });
 
@@ -1386,10 +1414,21 @@ router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
 
     if (policy.decision === 'retry_required') {
       await recordFailedVerificationAttempt(session.id, req.user.id);
+      const nextChallenge = await issueAttendanceChallenge({
+        sessionId: session.id,
+        studentId: req.user.id,
+        deviceId: device.id,
+        rotationSeconds: session.keyRotationSeconds,
+        gpsVerified: resolvedGpsVerified,
+        gpsDistanceMeters: resolvedGpsDistance,
+        ultrasonicVerified: resolvedUltrasonicVerified,
+        ultrasonicConfidence: resolvedUltrasonicConfidence,
+      });
       return res.status(422).json({
         retryRequired: true,
         message: policy.retryMessage,
         riskFlags: policy.riskFlags,
+        nextChallenge,
       });
     }
 
@@ -1428,6 +1467,7 @@ router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
         evidenceExpiresAt,
       },
       primaryFrameBase64: body.framesBase64[0],
+      primaryMimeType,
       evidenceExpiresAt,
     });
 

@@ -3,7 +3,6 @@
  * Validates hardware-backed platform integrity tokens when configured, and enforces strict
  * failure when APP_ATTESTATION_REQUIRED=true.
  */
-import crypto from 'node:crypto';
 import { GoogleAuth } from 'google-auth-library';
 import { env } from '../config/env.js';
 
@@ -116,7 +115,6 @@ function verifyIosAppAttestPayload(token) {
     };
   }
 
-  // Validate base64 CBOR attestation/assertion envelope structure and expected RP ID hash
   let decoded;
   try {
     decoded = Buffer.from(token, 'base64');
@@ -132,25 +130,14 @@ function verifyIosAppAttestPayload(token) {
     };
   }
 
-  const expectedRpIdHash = crypto
-    .createHash('sha256')
-    .update(`${env.APPLE_APP_ATTEST_TEAM_ID}.${env.APPLE_APP_ATTEST_BUNDLE_ID}`)
-    .digest();
-
-  // Check if expected RP ID hash is present inside the authenticatorData portion of the CBOR payload
-  if (!decoded.includes(expectedRpIdHash)) {
-    return {
-      configured: true,
-      verified: false,
-      status: 'attestation_failed',
-      reason: 'Apple App Attest RP ID hash mismatch',
-    };
-  }
-
+  // Fail closed until full CBOR + Apple App Attest Root CA X.509 certificate chain
+  // verification and single-use challenge binding are integrated.
   return {
     configured: true,
-    verified: true,
-    status: 'app_attest_verified',
+    verified: false,
+    status: 'attestation_not_implemented',
+    reason:
+      'Full Apple App Attest CBOR/X.509 verification is required before enabling iOS attestation.',
   };
 }
 

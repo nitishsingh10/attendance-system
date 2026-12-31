@@ -373,12 +373,18 @@ export default function MarkAttendanceScreen() {
       setResult(res.record);
       setStep('result');
     } catch (err) {
-      const e = err as Error & { retryRequired?: boolean };
+      const e = err as Error & {
+        retryRequired?: boolean;
+        nextChallenge?: ChallengePayload['challenge'];
+      };
+      if (e.retryRequired && e.nextChallenge) {
+        setChallengeData((prev) => (prev ? { ...prev, challenge: e.nextChallenge! } : prev));
+      }
       Alert.alert(
         e.retryRequired ? 'Capture Unclear — Retry' : 'Submission Failed',
         e.message || 'Please scan the QR again.'
       );
-      if (!e.retryRequired) {
+      if (!e.retryRequired || !e.nextChallenge) {
         setScanLock(false);
         setChallengeData(null);
         setStep('scan_qr');

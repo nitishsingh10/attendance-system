@@ -8,7 +8,7 @@ import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { RedisStore } from 'rate-limit-redis';
 import { sql } from 'drizzle-orm';
-import { env } from './config/env.js';
+import { env, isOriginAllowed as isConfiguredOriginAllowed } from './config/env.js';
 import { db } from './db/index.js';
 import { redis } from './services/redisService.js';
 import { verifyAppToken } from './services/cryptoService.js';
@@ -54,19 +54,9 @@ export function createApp() {
   app.use(attachRequestId);
   app.use(helmet());
 
-  const allowedOrigins = env.APP_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
   const isOriginAllowed = (origin) => {
     if (!origin) return true; // Mobile native requests & server-to-server
-    return allowedOrigins.some((pattern) => {
-      if (pattern === '*') return true;
-      if (pattern.includes('*')) {
-        const regex = new RegExp(
-          `^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+')}$`
-        );
-        return regex.test(origin);
-      }
-      return pattern === origin;
-    });
+    return isConfiguredOriginAllowed(origin);
   };
 
   app.use(
@@ -75,7 +65,9 @@ export function createApp() {
         if (isOriginAllowed(origin)) {
           return callback(null, true);
         }
-        return callback(new Error(`Origin ${origin} not allowed by CORS`));
+        const err = new Error(`Origin ${origin} not allowed by CORS`);
+        err.statusCode = 403;
+        return callback(err);
       },
       credentials: true,
     })
@@ -123,7 +115,7 @@ export function createApp() {
       max: 30,
       keyGenerator: rateLimitKeyByUserOrIp,
       store: createRedisStore('rl:chal:'),
-      passOnStoreError: true,
+      passOnStoreError: false,
       standardHeaders: true,
       legacyHeaders: false,
     })
@@ -135,7 +127,7 @@ export function createApp() {
       max: 20,
       keyGenerator: rateLimitKeyByUserOrIp,
       store: createRedisStore('rl:upload:'),
-      passOnStoreError: true,
+      passOnStoreError: false,
       standardHeaders: true,
       legacyHeaders: false,
     })

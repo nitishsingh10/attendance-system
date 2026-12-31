@@ -43,6 +43,7 @@ import {
   isSessionAttemptLocked,
   generateRotatingQrFrame,
   verifyRotatingQrToken,
+  redis,
 } from '../services/redisService.js';
 import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
@@ -358,8 +359,9 @@ router.get('/:code/qr-stream', async (req, res) => {
       try {
         const nowMs = Date.now();
         const remainingSeconds = Math.max(0, Math.ceil((cachedExpiresAtMs - nowMs) / 1000));
-        // Refresh DB status & submission count every 5 ticks (5s) or when timer hits 0
-        if (tickCount % 5 === 0 || remainingSeconds === 0) {
+        const endedSignal = await redis.get(`session:ended:${session.id}`).catch(() => null);
+        // Refresh DB status & submission count every 5 ticks (5s), when timer hits 0, or on immediate end signal
+        if (tickCount % 5 === 0 || remainingSeconds === 0 || endedSignal) {
           const current = await loadAndRefreshSession(eq(attendanceSessions.id, session.id));
           if (!current || closed) {
             cleanupStream();
@@ -464,6 +466,9 @@ router.post('/:id/end', authenticate, requireRole('teacher'), async (req, res, n
       .set({ status: 'ended', endedAt: new Date() })
       .where(eq(attendanceSessions.id, id))
       .returning();
+
+    // Notify any active SSE projector stream immediately (< 1s)
+    await redis.set(`session:ended:${id}`, '1', 'EX', 60).catch(() => null);
 
     await logAudit({
       actorId: req.user.id,

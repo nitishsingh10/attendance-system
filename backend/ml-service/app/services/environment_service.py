@@ -7,8 +7,12 @@ Maintains a strictly SEPARATE representation from facial identity:
   reference descriptors stored per classroom under `data/classrooms/<classroom_id>/`.
 """
 
+import fcntl
 import json
+import os
 import re
+import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -20,6 +24,7 @@ from app.core.config import settings
 from app.services.image_utils import cosine_similarity
 
 SAFE_CLASSROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ENV_FILE_LOCK = threading.Lock()
 
 
 class EnvironmentService:
@@ -47,9 +52,34 @@ class EnvironmentService:
         except Exception:
             return []
 
-    def _save_references(self, classroom_id: str, refs: list[dict]) -> None:
+    def _mutate_references(self, classroom_id: str, mutator) -> tuple[list[dict], object]:
         path = self._classroom_file(classroom_id)
-        path.write_text(json.dumps(refs, indent=2), encoding="utf-8")
+        lock_path = path.with_suffix(".lock")
+        with _ENV_FILE_LOCK:
+            with open(lock_path, "a+") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    refs = []
+                    if path.exists():
+                        try:
+                            refs = json.loads(path.read_text(encoding="utf-8"))
+                        except Exception:
+                            refs = []
+                    updated_refs, result = mutator(refs)
+                    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+                            json.dump(updated_refs, tmp_f, indent=2)
+                            tmp_f.flush()
+                            os.fsync(tmp_f.fileno())
+                        os.replace(tmp_name, path)
+                    except Exception:
+                        if os.path.exists(tmp_name):
+                            os.unlink(tmp_name)
+                        raise
+                    return updated_refs, result
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def extract_scene_descriptor(
         self, image: np.ndarray, face_bbox: Optional[list[int]] = None
@@ -124,29 +154,30 @@ class EnvironmentService:
         lighting_condition: str = "normal",
     ) -> dict:
         descriptor = self.extract_scene_descriptor(image, face_bbox=None)
-        refs = self._load_references(classroom_id)
         reference_id = str(uuid.uuid4())
-        refs.append(
-            {
-                "reference_id": reference_id,
-                "angle_label": angle_label,
-                "lighting_condition": lighting_condition,
-                "descriptor": descriptor.tolist(),
-            }
+        entry = {
+            "reference_id": reference_id,
+            "angle_label": angle_label,
+            "lighting_condition": lighting_condition,
+            "descriptor": descriptor.tolist(),
+        }
+        updated_refs, _ = self._mutate_references(
+            classroom_id,
+            lambda refs: ([*refs, entry], None),
         )
-        self._save_references(classroom_id, refs)
         return {
             "reference_id": reference_id,
             "classroom_id": classroom_id,
-            "total_references": len(refs),
+            "total_references": len(updated_refs),
             "descriptor_dim": int(descriptor.size),
         }
 
     def delete_classroom_reference(self, classroom_id: str, reference_id: str) -> int:
-        refs = self._load_references(classroom_id)
-        filtered = [r for r in refs if r.get("reference_id") != reference_id]
-        self._save_references(classroom_id, filtered)
-        return len(filtered)
+        updated_refs, _ = self._mutate_references(
+            classroom_id,
+            lambda refs: ([r for r in refs if r.get("reference_id") != reference_id], None),
+        )
+        return len(updated_refs)
 
     def verify_environment(
         self,

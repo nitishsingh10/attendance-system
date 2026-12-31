@@ -153,8 +153,9 @@ def _verify_pipeline_sync(req: PipelineVerifyRequest) -> PipelineVerifyResponse:
         "bbox": primary_bbox,
     }
 
+    raw_faces = [d[0] if d else None for d in detections]
     liveness_result = liveness_service.analyze(
-        frames, bboxes, challenge=req.liveness_challenge
+        frames, bboxes, challenge=req.liveness_challenge, raw_faces=raw_faces
     )
     env_result = environment_service.verify_environment(
         primary_frame, classroom_id=req.classroom_id, face_bbox=primary_bbox

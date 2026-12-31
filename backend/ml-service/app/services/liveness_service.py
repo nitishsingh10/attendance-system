@@ -29,8 +29,16 @@ class LivenessService:
         lap_var = float(cv2.Laplacian(roi, cv2.CV_64F).var()) if roi.size > 0 else 0.0
         sharpness_score = min(1.0, lap_var / 120.0)
 
-        # 2. 2D FFT high-frequency periodic Moire ratio (screens show periodic subpixel spikes)
-        fft_roi = cv2.resize(roi, (128, 128)).astype(np.float32)
+        # 2. Preserve native pixel pitch for 2D FFT Moire analysis (center-crop instead of downscaling)
+        rh, rw = roi.shape[:2]
+        if rh >= 128 and rw >= 128:
+            cy0 = (rh - 128) // 2
+            cx0 = (rw - 128) // 2
+            fft_roi = roi[cy0 : cy0 + 128, cx0 : cx0 + 128].astype(np.float32)
+        elif roi.size > 0:
+            fft_roi = cv2.resize(roi, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        else:
+            fft_roi = np.zeros((128, 128), dtype=np.float32)
         fshift = np.fft.fftshift(np.fft.fft2(fft_roi))
         magnitude = np.log1p(np.abs(fshift))
         cy, cx = 64, 64
@@ -66,6 +74,7 @@ class LivenessService:
         frames: list[np.ndarray],
         bboxes: list[Optional[list[int]]],
         challenge: Optional[str],
+        raw_faces: Optional[list[Optional[np.ndarray]]] = None,
     ) -> tuple[float, bool, list[str]]:
         flags: list[str] = []
         if len(frames) < 2:
@@ -73,22 +82,37 @@ class LivenessService:
             flags.append("single_frame_no_temporal_consistency")
             return 0.55, False, flags
 
-        diffs = []
-        face_centers_x = []
+        face_diffs = []
+        yaw_ratios = []
+        mouth_widths = []
+
         for idx in range(len(frames)):
             bbox = bboxes[idx]
-            if bbox:
-                x, y, w, h = bbox
-                face_centers_x.append((x + w / 2.0) / float(frames[idx].shape[1]))
+            raw = raw_faces[idx] if raw_faces and idx < len(raw_faces) else None
+            if raw is not None and len(raw) >= 14:
+                # YuNet landmarks: 4,5=right_eye; 6,7=left_eye; 8,9=nose; 10,11=mouth_r; 12,13=mouth_l
+                re_x, le_x, nose_x = float(raw[4]), float(raw[6]), float(raw[8])
+                eye_span = abs(le_x - re_x)
+                if eye_span > 8.0:
+                    yaw_ratios.append((nose_x - min(re_x, le_x)) / eye_span)
+                    mouth_widths.append(abs(float(raw[12]) - float(raw[10])) / eye_span)
 
-            if idx > 0:
-                g1 = cv2.resize(cv2.cvtColor(frames[idx - 1], cv2.COLOR_BGR2GRAY), (160, 160))
-                g2 = cv2.resize(cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY), (160, 160))
-                abs_diff = float(np.mean(np.abs(g2.astype(np.float32) - g1.astype(np.float32))))
-                diffs.append(abs_diff)
+            if idx > 0 and bbox and bboxes[idx - 1]:
+                x1, y1, w1, h1 = bboxes[idx - 1]
+                x2, y2, w2, h2 = bbox
+                if w1 > 0 and h1 > 0 and w2 > 0 and h2 > 0:
+                    c1 = cv2.resize(
+                        cv2.cvtColor(frames[idx - 1][y1 : y1 + h1, x1 : x1 + w1], cv2.COLOR_BGR2GRAY),
+                        (112, 112),
+                    )
+                    c2 = cv2.resize(
+                        cv2.cvtColor(frames[idx][y2 : y2 + h2, x2 : x2 + w2], cv2.COLOR_BGR2GRAY),
+                        (112, 112),
+                    )
+                    face_diffs.append(float(np.mean(np.abs(c2.astype(np.float32) - c1.astype(np.float32)))))
 
-        mean_motion = float(np.mean(diffs)) if diffs else 0.0
-        if mean_motion < 0.8:
+        mean_motion = float(np.mean(face_diffs)) if face_diffs else 0.0
+        if mean_motion < 1.2:
             flags.append("static_frame_replay_suspected")
             temporal_score = 0.20
         elif mean_motion > 45.0:
@@ -98,14 +122,26 @@ class LivenessService:
             temporal_score = min(1.0, 0.55 + mean_motion / 20.0)
 
         challenge_verified = True
-        if challenge in ("turn_left", "turn_right") and len(face_centers_x) >= 2:
-            dx = face_centers_x[-1] - face_centers_x[0]
-            if abs(dx) < 0.015:
+        if challenge in ("turn_left", "turn_right"):
+            if len(yaw_ratios) < 2:
                 challenge_verified = False
-                flags.append(f"active_challenge_not_observed:{challenge}")
-        elif challenge in ("blink", "smile") and mean_motion < 1.2:
+                flags.append(f"active_challenge_landmarks_missing:{challenge}")
+            else:
+                # 3D nose-to-eye parallax shift (flat 2D photo translation leaves ratio constant)
+                if (max(yaw_ratios) - min(yaw_ratios)) < 0.08:
+                    challenge_verified = False
+                    flags.append(f"active_challenge_flat_or_no_yaw:{challenge}")
+        elif challenge == "smile":
+            if len(mouth_widths) >= 2:
+                if (max(mouth_widths) - min(mouth_widths)) < 0.04 and mean_motion < 2.0:
+                    challenge_verified = False
+                    flags.append("active_challenge_no_smile_change")
+            elif mean_motion < 1.5:
+                challenge_verified = False
+                flags.append("active_challenge_low_motion:smile")
+        elif challenge == "blink" and mean_motion < 1.5:
             challenge_verified = False
-            flags.append(f"active_challenge_low_motion:{challenge}")
+            flags.append("active_challenge_low_motion:blink")
 
         return round(temporal_score, 4), challenge_verified, flags
 
@@ -114,6 +150,7 @@ class LivenessService:
         frames: list[np.ndarray],
         bboxes: list[Optional[list[int]]],
         challenge: Optional[str] = None,
+        raw_faces: Optional[list[Optional[np.ndarray]]] = None,
     ) -> dict:
         passive_metrics_list = [
             self._passive_frame_metrics(frame, bbox) for frame, bbox in zip(frames, bboxes)
@@ -129,7 +166,7 @@ class LivenessService:
         )
 
         temporal_score, challenge_verified, flags = self._temporal_and_challenge_score(
-            frames, bboxes, challenge
+            frames, bboxes, challenge, raw_faces=raw_faces
         )
 
         if avg_sharpness < 0.30:
