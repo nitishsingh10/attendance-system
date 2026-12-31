@@ -41,9 +41,23 @@ const envSchema = z.object({
   BIOMETRIC_ENCRYPTION_KEY: z
     .string()
     .regex(/^[0-9a-fA-F]{64}$/, 'BIOMETRIC_ENCRYPTION_KEY must be a 64-character hex string (32 bytes)'),
+  EVIDENCE_ENCRYPTION_KEY: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, 'EVIDENCE_ENCRYPTION_KEY must be a 64-character hex string (32 bytes)'),
   OAUTH_TOKEN_ENCRYPTION_KEY: z
     .string()
     .regex(/^[0-9a-fA-F]{64}$/, 'OAUTH_TOKEN_ENCRYPTION_KEY must be a 64-character hex string (32 bytes)'),
+
+  // Reverse proxy & native app attestation configuration
+  TRUST_PROXY: z.string().default('loopback, linklocal, uniquelocal'),
+  APP_ATTESTATION_REQUIRED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  PLAY_INTEGRITY_PACKAGE_NAME: z.string().default(''),
+  GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: z.string().default(''),
+  APPLE_APP_ATTEST_TEAM_ID: z.string().default(''),
+  APPLE_APP_ATTEST_BUNDLE_ID: z.string().default(''),
 
   // Internal FastAPI ML Service
   ML_SERVICE_URL: z.string().url().default('http://127.0.0.1:8000'),
@@ -62,6 +76,41 @@ const parsed = envSchema.safeParse(process.env);
 if (!parsed.success) {
   console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);
   process.exit(1);
+}
+
+const KNOWN_PLACEHOLDER_SECRETS = new Set([
+  'replace-with-64-char-random-hex-jwt-secret-for-production',
+  'replace-with-64-char-random-hex-qr-signing-secret',
+  'replace-with-shared-internal-ml-service-secret',
+  '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+  'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+  'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+]);
+
+if (parsed.data.NODE_ENV === 'production') {
+  const prodErrors = [];
+  if (parsed.data.ALLOW_OPEN_TEST_ROLES) {
+    prodErrors.push('ALLOW_OPEN_TEST_ROLES must be false in production');
+  }
+  if (parsed.data.APP_ORIGIN.split(',').some((o) => o.trim() === '*')) {
+    prodErrors.push('APP_ORIGIN cannot contain wildcard "*" in production');
+  }
+  for (const keyName of [
+    'JWT_SECRET',
+    'QR_SIGNING_SECRET',
+    'BIOMETRIC_ENCRYPTION_KEY',
+    'EVIDENCE_ENCRYPTION_KEY',
+    'OAUTH_TOKEN_ENCRYPTION_KEY',
+    'ML_INTERNAL_SECRET',
+  ]) {
+    if (KNOWN_PLACEHOLDER_SECRETS.has(parsed.data[keyName])) {
+      prodErrors.push(`${keyName} cannot use an example placeholder value in production`);
+    }
+  }
+  if (prodErrors.length > 0) {
+    console.error('Unsafe production environment configuration:', prodErrors);
+    process.exit(1);
+  }
 }
 
 /** @type {z.infer<typeof envSchema>} */

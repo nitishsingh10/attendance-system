@@ -10,13 +10,23 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
+import * as Crypto from 'expo-crypto';
+import { sha256 } from '@noble/hashes/sha256';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '@/theme/colors';
-import { API_URL } from '@/services/api';
+import { API_URL, mobileFetch, setPkceCodeVerifier } from '@/services/api';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 WebBrowser.maybeCompleteAuthSession();
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
 
 export default function MobileLoginScreen() {
   const { completeExternalLogin } = useMobileAuth();
@@ -28,10 +38,14 @@ export default function MobileLoginScreen() {
     setError(null);
     setSubmitting(true);
     try {
+      const codeVerifier = bytesToBase64Url(Crypto.getRandomBytes(48));
+      const codeChallenge = bytesToBase64Url(sha256(new TextEncoder().encode(codeVerifier)));
+      await setPkceCodeVerifier(codeVerifier);
+
       const returnUrl = Linking.createURL('auth-callback');
       const authStartUrl = `${API_URL}/api/v1/auth/google/mobile-start?returnUrl=${encodeURIComponent(
         returnUrl
-      )}`;
+      )}&codeChallenge=${encodeURIComponent(codeChallenge)}&codeChallengeMethod=S256&includeCalendar=false`;
 
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
         window.location.href = authStartUrl;
@@ -40,6 +54,7 @@ export default function MobileLoginScreen() {
 
       const result = await WebBrowser.openAuthSessionAsync(authStartUrl, returnUrl);
       if (result.type !== 'success' || !result.url) {
+        await setPkceCodeVerifier(null);
         if (result.type !== 'cancel' && result.type !== 'dismiss') {
           setError('Google sign-in did not complete.');
         }
@@ -49,20 +64,31 @@ export default function MobileLoginScreen() {
       const parsed = Linking.parse(result.url);
       const errParam = parsed.queryParams?.error;
       if (errParam) {
+        await setPkceCodeVerifier(null);
         setError(String(errParam));
         return;
       }
 
-      const token = parsed.queryParams?.token;
-      const requiresReg = parsed.queryParams?.requiresRegistration === 'true';
-      if (!token) {
-        setError('Authentication completed without a session token.');
+      const code = parsed.queryParams?.code;
+      if (!code) {
+        await setPkceCodeVerifier(null);
+        setError('Authentication completed without an authorization code.');
         return;
       }
 
-      await completeExternalLogin(String(token));
-      router.replace(requiresReg ? '/(auth)/register' : '/(tabs)/home');
+      const exchanged = await mobileFetch<{
+        token: string;
+        requiresRegistration: boolean;
+      }>('/api/v1/auth/mobile/exchange', {
+        method: 'POST',
+        body: JSON.stringify({ code: String(code), codeVerifier }),
+      });
+      await setPkceCodeVerifier(null);
+
+      await completeExternalLogin(exchanged.token);
+      router.replace(exchanged.requiresRegistration ? '/(auth)/register' : '/(tabs)/home');
     } catch (err) {
+      await setPkceCodeVerifier(null);
       setError(err instanceof Error ? err.message : 'Unable to complete Google Sign-In');
     } finally {
       setSubmitting(false);

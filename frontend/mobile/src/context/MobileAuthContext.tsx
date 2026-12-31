@@ -166,6 +166,11 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   };
 
   const signOut = async () => {
+    try {
+      await mobileFetch('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local auth state even if network is unavailable
+    }
     await setAuthToken(null);
     setUser(null);
     setProfile(null);

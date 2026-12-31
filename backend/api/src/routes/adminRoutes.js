@@ -42,8 +42,10 @@ import {
   enrollClassroomReference,
   deleteClassroomReference,
 } from '../services/mlClientService.js';
+import { validateUploadedImageBase64 } from '../services/imageValidationService.js';
 
 const router = express.Router();
+const largeUploadParser = express.json({ limit: '12mb' });
 
 router.use(authenticate, requireRole('admin'));
 
@@ -207,6 +209,7 @@ router.patch('/teachers/:id', async (req, res, next) => {
           .set({
             ...(body.fullName !== undefined ? { fullName: body.fullName.trim() } : {}),
             ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
+            ...(body.isActive === false ? { tokenVersion: sql`${users.tokenVersion} + 1` } : {}),
             updatedAt: new Date(),
           })
           .where(eq(users.id, teacherId));
@@ -599,7 +602,7 @@ router.patch('/classrooms/:id/geofence', async (req, res, next) => {
   }
 });
 
-router.post('/classrooms/:id/references', async (req, res, next) => {
+router.post('/classrooms/:id/references', largeUploadParser, async (req, res, next) => {
   try {
     const classroomId = z.string().uuid().parse(req.params.id);
     const body = z
@@ -609,6 +612,14 @@ router.post('/classrooms/:id/references', async (req, res, next) => {
         lightingCondition: z.string().max(60).optional().default('normal'),
       })
       .parse(req.body);
+
+    const imgCheck = await validateUploadedImageBase64(body.imageBase64, {
+      minWidth: 320,
+      minHeight: 320,
+    });
+    if (!imgCheck.ok) {
+      return res.status(400).json({ error: 'Invalid photo' });
+    }
 
     const classroom = await db.query.classrooms.findFirst({
       where: eq(classrooms.id, classroomId),
@@ -720,6 +731,47 @@ router.get('/students', async (_req, res, next) => {
       .orderBy(asc(students.rollNumber));
 
     res.json({ students: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * POST /api/v1/admin/students/:id/reset-biometrics
+ * Resets a student's locked facial template so they can re-enroll in the mobile app.
+ */
+router.post('/students/:id/reset-biometrics', async (req, res, next) => {
+  try {
+    const studentId = z.string().uuid().parse(req.params.id);
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, studentId),
+    });
+    if (!studentRow) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(biometricTemplates).where(eq(biometricTemplates.studentId, studentId));
+      await tx
+        .update(students)
+        .set({
+          faceEnrolled: false,
+          faceEnrolledAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(students.userId, studentId));
+    });
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_RESET_STUDENT_BIOMETRICS',
+      entityType: 'student',
+      entityId: studentId,
+      req,
+    });
+
+    res.json({ message: 'Student biometric enrollment reset. Student can now re-enroll once.' });
   } catch (err) {
     next(err);
   }

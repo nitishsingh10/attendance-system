@@ -134,3 +134,33 @@ def test_pipeline_rejects_blank_or_no_face_frames():
     assert body["face"]["confidence"] == 0.0
     assert body["liveness"]["passed"] is False
 
+
+def test_liveness_enforces_active_challenge_even_with_multiple_frames():
+    rng = np.random.default_rng(7)
+    f1 = rng.integers(50, 210, (240, 240, 3), dtype=np.uint8)
+    f2 = f1.copy()
+    # Slight pixel noise to pass static check, but zero horizontal head movement for turn_left
+    f2[10:20, 10:20] = (f2[10:20, 10:20].astype(np.int16) + 25).clip(0, 255).astype(np.uint8)
+    res = liveness_service.analyze(
+        [f1, f2],
+        [[60, 60, 100, 100], [60, 60, 100, 100]],
+        challenge="turn_left",
+    )
+    assert res["challenge_verified"] is False
+    assert res["passed"] is False
+    assert "active_challenge_not_observed:turn_left" in res["flags"]
+
+
+def test_image_decoder_rejects_non_image_zero_bytes():
+    zero_b64 = base64.b64encode(b"\x00" * 200).decode("ascii")
+    payload = {
+        "frames_base64": [zero_b64],
+        "reference_embedding": [0.1] * 128,
+    }
+    res = client.post(
+        "/v1/pipeline/verify",
+        headers=_auth_headers("POST", "/v1/pipeline/verify", payload),
+        data=json.dumps(payload),
+    )
+    assert res.status_code == 400
+

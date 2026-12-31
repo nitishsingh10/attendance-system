@@ -117,7 +117,7 @@ export default function StudentDashboardPage() {
     try {
       const redirectUri = `${window.location.origin}/auth/callback`;
       const res = await apiFetch<{ url: string }>(
-        `/api/v1/auth/google/url?includeCalendar=true&state=student&redirectUri=${encodeURIComponent(
+        `/api/v1/auth/google/url?includeCalendar=true&roleHint=student&redirectUri=${encodeURIComponent(
           redirectUri
         )}`
       );

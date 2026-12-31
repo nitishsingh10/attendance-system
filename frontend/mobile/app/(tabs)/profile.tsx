@@ -226,14 +226,18 @@ export default function MobileProfileScreen() {
                 : 'Optional while Admin is in Photo Gallery mode. You may still pre-enroll your Day-1 baseline face.'}
           </Text>
 
-          <TouchableOpacity
-            style={styles.primaryBtn}
-            onPress={() => router.push('/enroll-face')}
-          >
-            <Text style={styles.primaryBtnText}>
-              {profile?.faceEnrolled ? 'Re-Enroll Face' : 'Enroll Face Now'}
+          {!profile?.faceEnrolled ? (
+            <TouchableOpacity
+              style={styles.primaryBtn}
+              onPress={() => router.push('/enroll-face')}
+            >
+              <Text style={styles.primaryBtnText}>Enroll Face Now</Text>
+            </TouchableOpacity>
+          ) : (
+            <Text style={[styles.cardSub, { fontStyle: 'italic' }]}>
+              Enrollment is locked. Ask an Administrator to reset biometrics if re-enrollment is required.
             </Text>
-          </TouchableOpacity>
+          )}
 
           {profile?.faceEnrolled && (
             <TouchableOpacity style={styles.dangerBtn} disabled={busy} onPress={withdrawBiometrics}>

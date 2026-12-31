@@ -49,6 +49,15 @@ export function haversineDistanceMeters(lat1, lon1, lat2, lon2) {
  */
 export function evaluateGeofence({ location, classroom, settings, nowMs = Date.now() }) {
   if (!location || typeof location !== 'object') {
+    if (settings?.geofenceRequired === false) {
+      return {
+        ok: true,
+        verified: false,
+        distanceMeters: null,
+        targetSource: null,
+        radiusMeters: null,
+      };
+    }
     return {
       ok: false,
       httpStatus: 400,

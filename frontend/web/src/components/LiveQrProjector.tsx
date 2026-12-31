@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Camera, CheckCircle2, Clock, ShieldCheck, Volume2, XCircle } from 'lucide-react';
-import { API_BASE_URL, getStoredToken } from '@/lib/api';
+import { API_BASE_URL } from '@/lib/api';
 import { UltrasonicBeaconPlayer, UltrasonicPayload } from '@/lib/ultrasonicBeacon';
 
 export interface ActiveSessionMeta {
@@ -202,11 +202,8 @@ export function LiveQrProjector({
     return () => clearInterval(timer);
   }, [status, onSessionEnded]);
 
-  // Subscribe to Server-Sent Events via Authorization header
+  // Subscribe to Server-Sent Events via HttpOnly session cookie
   useEffect(() => {
-    const token = getStoredToken();
-    if (!token) return;
-
     const controller = new AbortController();
     const url = `${API_BASE_URL}/api/v1/sessions/${encodeURIComponent(
       session.sessionPublicCode
@@ -215,7 +212,7 @@ export function LiveQrProjector({
     (async () => {
       try {
         const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: 'include',
           signal: controller.signal,
         });
         if (!res.ok || !res.body) return;

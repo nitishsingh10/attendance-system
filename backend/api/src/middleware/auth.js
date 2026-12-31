@@ -6,18 +6,63 @@ import { db } from '../db/index.js';
 import { users } from '../db/schema.js';
 import { verifyAppToken } from '../services/cryptoService.js';
 
+export const SESSION_COOKIE_NAME = 'pw_att_session';
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 /**
- * Verifies the Bearer JWT and attaches `req.user` from PostgreSQL.
+ * Parses a named cookie from the raw Cookie header without external dependencies.
+ */
+export function getCookieValue(req, name) {
+  const cookieHeader = req.headers?.cookie;
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Extracts the application JWT from either Authorization Bearer header (mobile/API)
+ * or the HttpOnly session cookie (web).
+ */
+export function extractAuthToken(req) {
+  const authHeader = req.headers?.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    if (bearer) return bearer;
+  }
+  return getCookieValue(req, SESSION_COOKIE_NAME);
+}
+
+/**
+ * Verifies the Bearer/Cookie JWT, enforces tokenVersion revocation, and attaches `req.user`.
  */
 export async function authenticate(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const authHeader = req.headers?.authorization;
+  const hasBearer = Boolean(authHeader && authHeader.startsWith('Bearer '));
+  const token = extractAuthToken(req);
+  if (!token) {
     return res.status(401).json({ error: 'Authentication required' });
   }
 
-  const token = authHeader.slice('Bearer '.length).trim();
+  // CSRF guard for cookie-authenticated mutations
+  if (!hasBearer && !SAFE_HTTP_METHODS.has(req.method)) {
+    if (req.headers['x-requested-with'] !== 'pw-web') {
+      return res.status(403).json({ error: 'CSRF protection: missing required request header.' });
+    }
+  }
+
   try {
-    // Verify the JWT and extract the payload : payload contains the subject (user ID) and other claims.
     const payload = await verifyAppToken(token);
     const user = await db.query.users.findFirst({
       where: eq(users.id, payload.sub),
@@ -25,6 +70,10 @@ export async function authenticate(req, res, next) {
 
     if (!user || !user.isActive) {
       return res.status(401).json({ error: 'Account is inactive or not found' });
+    }
+
+    if ((payload.tv ?? 1) !== user.tokenVersion) {
+      return res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
     }
 
     req.user = user;

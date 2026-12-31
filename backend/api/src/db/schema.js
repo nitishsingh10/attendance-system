@@ -47,6 +47,7 @@ export const users = pgTable(
     fullName: text('full_name').notNull(),
     avatarUrl: text('avatar_url'),
     isActive: boolean('is_active').notNull().default(true),
+    tokenVersion: integer('token_version').notNull().default(1),
     // Students complete self-registration and verification before accessing attendance flows
     registrationCompleted: boolean('registration_completed').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -279,6 +280,12 @@ export const devices = pgTable(
     uniqueIndex('devices_one_active_per_student_uidx')
       .on(table.studentId)
       .where(sql`${table.status} = 'active'`),
+    uniqueIndex('devices_active_key')
+      .on(table.publicKeyPem)
+      .where(sql`${table.status} = 'active'`),
+    uniqueIndex('devices_active_fp')
+      .on(table.deviceFingerprint)
+      .where(sql`${table.status} = 'active'`),
   ]
 );
 
@@ -402,6 +409,7 @@ export const attendanceRecords = pgTable(
   (table) => [
     // Hard database guarantee: one attendance record per student per session
     uniqueIndex('attendance_one_per_student_session_idx').on(table.sessionId, table.studentId),
+    index('attendance_student_idx').on(table.studentId),
     index('attendance_status_idx').on(table.status),
   ]
 );

@@ -161,6 +161,9 @@ export default function TeacherDashboardPage() {
     sessionId: string;
     title: string;
     items: GalleryItem[];
+    page: number;
+    totalPages: number;
+    total: number;
   } | null>(null);
   const [loadingGallery, setLoadingGallery] = useState(false);
 
@@ -339,7 +342,7 @@ export default function TeacherDashboardPage() {
     try {
       const redirectUri = `${window.location.origin}/auth/callback`;
       const res = await apiFetch<{ url: string }>(
-        `/api/v1/auth/google/url?includeCalendar=true&redirectUri=${encodeURIComponent(redirectUri)}`
+        `/api/v1/auth/google/url?includeCalendar=true&roleHint=teacher&redirectUri=${encodeURIComponent(redirectUri)}`
       );
       window.location.href = res.url;
     } catch (err) {
@@ -389,28 +392,29 @@ export default function TeacherDashboardPage() {
     }
   };
 
-  const openSessionGallery = async (s: TeacherSession) => {
+  const openSessionGallery = async (s: { id: string; subjectCode: string; batchCode: string }, page = 1) => {
     setError(null);
     setLoadingGallery(true);
     setGalleryModal({
       sessionId: s.id,
       title: `${s.subjectCode} — ${s.batchCode}`,
       items: [],
+      page,
+      totalPages: 1,
+      total: 0,
     });
     try {
-      const res = await apiFetch<{ items: GalleryItem[] }>(
-        `/api/v1/teacher/sessions/${s.id}/evidence-gallery`
-      );
-      const priority: Record<string, number> = { flagged: 0, pending: 1, rejected: 2, approved: 3 };
-      const sortedItems = [...res.items].sort((a, b) => {
-        const diff = (priority[a.status] ?? 9) - (priority[b.status] ?? 9);
-        if (diff !== 0) return diff;
-        return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
-      });
+      const res = await apiFetch<{
+        items: GalleryItem[];
+        pagination?: { page: number; totalPages: number; total: number };
+      }>(`/api/v1/teacher/sessions/${s.id}/evidence-gallery?page=${page}&limit=20`);
       setGalleryModal({
         sessionId: s.id,
         title: `${s.subjectCode} — ${s.batchCode}`,
-        items: sortedItems,
+        items: res.items,
+        page: res.pagination?.page ?? page,
+        totalPages: res.pagination?.totalPages ?? 1,
+        total: res.pagination?.total ?? res.items.length,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load session photos');
@@ -1237,6 +1241,44 @@ export default function TeacherDashboardPage() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {galleryModal.totalPages > 1 && (
+              <div className="mt-6 flex items-center justify-between border-t border-slate-100 pt-4 text-xs text-slate-600">
+                <span>
+                  Page {galleryModal.page} of {galleryModal.totalPages} ({galleryModal.total} submissions)
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={loadingGallery || galleryModal.page <= 1}
+                    onClick={() => {
+                      const [subjectCode, batchCode] = galleryModal.title.split(' — ');
+                      openSessionGallery(
+                        { id: galleryModal.sessionId, subjectCode, batchCode },
+                        galleryModal.page - 1
+                      );
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingGallery || galleryModal.page >= galleryModal.totalPages}
+                    onClick={() => {
+                      const [subjectCode, batchCode] = galleryModal.title.split(' — ');
+                      openSessionGallery(
+                        { id: galleryModal.sessionId, subjectCode, batchCode },
+                        galleryModal.page + 1
+                      );
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
               </div>
             )}
           </div>

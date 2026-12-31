@@ -24,10 +24,23 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   livenessPassThreshold: 0.60,
 };
 
+let cachedSettings = null;
+let cachedSettingsAt = 0;
+const SETTINGS_CACHE_TTL_MS = 5000;
+
+export function invalidateSystemSettingsCache() {
+  cachedSettings = null;
+  cachedSettingsAt = 0;
+}
+
 /**
- * Loads the global runtime settings row, creating it with safe testing defaults if absent.
+ * Loads the global runtime settings row with a 5-second in-memory cache.
  */
 export async function getSystemSettings() {
+  if (cachedSettings && Date.now() - cachedSettingsAt < SETTINGS_CACHE_TTL_MS) {
+    return cachedSettings;
+  }
+
   let row = await db.query.systemSettings.findFirst({
     where: eq(systemSettings.id, 'global'),
   });
@@ -45,6 +58,8 @@ export async function getSystemSettings() {
       }));
   }
 
+  cachedSettings = row;
+  cachedSettingsAt = Date.now();
   return row;
 }
 
@@ -108,5 +123,7 @@ export async function updateSystemSettings(patch, adminUserId) {
     .where(eq(systemSettings.id, 'global'))
     .returning();
 
+  cachedSettings = updated;
+  cachedSettingsAt = Date.now();
   return updated;
 }

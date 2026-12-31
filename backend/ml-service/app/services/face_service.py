@@ -8,6 +8,7 @@ Never falls back to insecure heuristic descriptors (Haar/HOG) so non-face frames
 (walls, ceilings, covered cameras) are strictly rejected.
 """
 
+import threading
 from typing import Optional
 import cv2
 import numpy as np
@@ -20,6 +21,8 @@ YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 SFACE_FILENAME = "face_recognition_sface_2021dec.onnx"
 YUNET_SCORE_THRESHOLD = 0.82
 MIN_FACE_SIZE_PX = 60
+
+_SFACE_LOCK = threading.Lock()
 
 
 class FaceRecognitionService:
@@ -84,6 +87,25 @@ class FaceRecognitionService:
 
         return max(valid_faces, key=lambda item: item[1][2] * item[1][3])
 
+    def extract_embedding_from_detected(
+        self, image: np.ndarray, raw_face_row: np.ndarray, bbox: list[int]
+    ) -> tuple[np.ndarray, list[int], float, str]:
+        """Extracts an aligned 128-d SFace ONNX facial embedding from an already-detected face."""
+        self._require_models()
+        x, y, fw, fh = bbox
+        crop = image[y : y + fh, x : x + fw]
+        gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
+        quality_score = min(1.0, max(0.1, sharpness / 250.0))
+
+        with _SFACE_LOCK:
+            aligned = self._sface_recognizer.alignCrop(image, raw_face_row)
+            feat = self._sface_recognizer.feature(aligned).flatten().astype(np.float32).copy()
+        norm = float(np.linalg.norm(feat))
+        if norm > 0:
+            feat = feat / norm
+        return feat, bbox, quality_score, "yunet+sface-onnx"
+
     def extract_embedding(
         self, image: np.ndarray
     ) -> tuple[np.ndarray, list[int], float, str]:
@@ -97,18 +119,7 @@ class FaceRecognitionService:
             )
 
         raw_face_row, bbox = detected
-        x, y, fw, fh = bbox
-        crop = image[y : y + fh, x : x + fw]
-        gray_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
-        quality_score = min(1.0, max(0.1, sharpness / 250.0))
-
-        aligned = self._sface_recognizer.alignCrop(image, raw_face_row)
-        feat = self._sface_recognizer.feature(aligned).flatten().astype(np.float32)
-        norm = float(np.linalg.norm(feat))
-        if norm > 0:
-            feat = feat / norm
-        return feat, bbox, quality_score, "yunet+sface-onnx"
+        return self.extract_embedding_from_detected(image, raw_face_row, bbox)
 
     def enroll_from_frames(self, images: list[np.ndarray]) -> tuple[list[float], str, float]:
         self._require_models()
@@ -138,10 +149,14 @@ class FaceRecognitionService:
         return mean_emb.tolist(), "yunet+sface-onnx", round(float(np.mean(qualities)), 4)
 
     def verify_face(
-        self, image: np.ndarray, reference_embedding: list[float]
+        self,
+        image: np.ndarray,
+        reference_embedding: list[float],
+        detected: Optional[tuple[np.ndarray, list[int]]] = None,
     ) -> dict:
         self._require_models()
-        detected = self.detect_primary_face(image)
+        if detected is None:
+            detected = self.detect_primary_face(image)
         if detected is None:
             return {
                 "face_detected": False,
@@ -151,7 +166,10 @@ class FaceRecognitionService:
                 "bbox": None,
             }
 
-        emb, bbox, _qual, model_used = self.extract_embedding(image)
+        raw_face_row, bbox = detected
+        emb, bbox, _qual, model_used = self.extract_embedding_from_detected(
+            image, raw_face_row, bbox
+        )
         ref = np.asarray(reference_embedding, dtype=np.float32)
         if ref.shape != emb.shape:
             confidence = 0.0

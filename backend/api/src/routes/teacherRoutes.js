@@ -26,6 +26,7 @@ import {
 } from '../db/schema.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { decryptAESGCM } from '../services/cryptoService.js';
+import { createThumbnailBase64 } from '../services/imageValidationService.js';
 import { processFacultyFeedback } from '../services/mlFeedbackService.js';
 import { env } from '../config/env.js';
 import { fetchTeacherGoogleCalendarEvents } from '../services/googleAuthService.js';
@@ -258,6 +259,30 @@ router.patch('/calendar/events/:id/link', async (req, res, next) => {
     });
     if (!existing) return res.status(404).json({ error: 'Calendar event not found' });
 
+    if (body.batchSubjectId) {
+      const allocation = await db.query.batchSubjects.findFirst({
+        where: and(
+          eq(batchSubjects.id, body.batchSubjectId),
+          eq(batchSubjects.teacherId, req.user.id),
+          eq(batchSubjects.isActive, true)
+        ),
+      });
+      if (!allocation) {
+        return res.status(403).json({
+          error: 'You are not assigned to this subject-batch allocation.',
+        });
+      }
+    }
+
+    if (body.classroomId) {
+      const room = await db.query.classrooms.findFirst({
+        where: eq(classrooms.id, body.classroomId),
+      });
+      if (!room) {
+        return res.status(404).json({ error: 'Classroom not found' });
+      }
+    }
+
     const [updated] = await db
       .update(calendarEvents)
       .set({
@@ -435,7 +460,7 @@ router.get('/attendance/:recordId/evidence', async (req, res, next) => {
         iv: evidence.iv,
         authTag: evidence.authTag,
       },
-      env.BIOMETRIC_ENCRYPTION_KEY
+      env.EVIDENCE_ENCRYPTION_KEY
     );
 
     await logAudit({
@@ -526,6 +551,9 @@ router.post('/attendance/:recordId/review', async (req, res, next) => {
 router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
   try {
     const sessionId = z.string().uuid().parse(req.params.sessionId);
+    const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
+    const limit = Math.min(50, Math.max(1, Number.parseInt(String(req.query.limit || '20'), 10) || 20));
+
     const session = await db.query.attendanceSessions.findFirst({
       where: and(
         eq(attendanceSessions.id, sessionId),
@@ -534,7 +562,7 @@ router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
     });
     if (!session) return res.status(404).json({ error: 'Session not found' });
 
-    const records = await db
+    const recordsMeta = await db
       .select({
         recordId: attendanceRecords.id,
         studentId: attendanceRecords.studentId,
@@ -549,36 +577,48 @@ router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
         riskLevel: attendanceRecords.riskLevel,
         riskFlags: attendanceRecords.riskFlags,
         submittedAt: attendanceRecords.submittedAt,
-        encryptedImage: attendanceEvidence.encryptedImage,
-        iv: attendanceEvidence.iv,
-        authTag: attendanceEvidence.authTag,
-        mimeType: attendanceEvidence.mimeType,
-        evidenceExpiresAt: attendanceEvidence.expiresAt,
       })
       .from(attendanceRecords)
       .innerJoin(users, eq(attendanceRecords.studentId, users.id))
       .innerJoin(students, eq(attendanceRecords.studentId, students.userId))
-      .leftJoin(attendanceEvidence, eq(attendanceRecords.id, attendanceEvidence.recordId))
       .where(eq(attendanceRecords.sessionId, sessionId))
       .orderBy(desc(attendanceRecords.submittedAt));
 
     const statusRank = { flagged: 0, pending: 1, rejected: 2, approved: 3 };
+    const sortedMeta = [...recordsMeta].sort((a, b) => {
+      const rankDiff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+      if (rankDiff !== 0) return rankDiff;
+      return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
+    });
+
+    const total = sortedMeta.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+    const pageSlice = sortedMeta.slice(offset, offset + limit);
+    const pageRecordIds = pageSlice.map((r) => r.recordId);
+
+    const evidenceRows =
+      pageRecordIds.length > 0
+        ? await db
+            .select()
+            .from(attendanceEvidence)
+            .where(inArray(attendanceEvidence.recordId, pageRecordIds))
+        : [];
+    const evidenceByRecord = new Map(evidenceRows.map((ev) => [ev.recordId, ev]));
+
     const now = new Date();
-    const items = records
-      .map((r) => {
+    const items = await Promise.all(
+      pageSlice.map(async (r) => {
         let dataUrl = null;
-        if (
-          r.encryptedImage &&
-          r.iv &&
-          r.authTag &&
-          (!r.evidenceExpiresAt || new Date(r.evidenceExpiresAt) > now)
-        ) {
+        const ev = evidenceByRecord.get(r.recordId);
+        if (ev && (!ev.expiresAt || new Date(ev.expiresAt) > now)) {
           try {
-            const b64 = decryptAESGCM(
-              { ciphertext: r.encryptedImage, iv: r.iv, authTag: r.authTag },
-              env.BIOMETRIC_ENCRYPTION_KEY
+            const fullB64 = decryptAESGCM(
+              { ciphertext: ev.encryptedImage, iv: ev.iv, authTag: ev.authTag },
+              env.EVIDENCE_ENCRYPTION_KEY
             );
-            dataUrl = `data:${r.mimeType || 'image/jpeg'};base64,${b64}`;
+            const thumbB64 = await createThumbnailBase64(fullB64, { width: 360, quality: 68 });
+            dataUrl = `data:image/jpeg;base64,${thumbB64}`;
           } catch {
             dataUrl = null;
           }
@@ -600,11 +640,7 @@ router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
           dataUrl,
         };
       })
-      .sort((a, b) => {
-        const rankDiff = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
-        if (rankDiff !== 0) return rankDiff;
-        return new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime();
-      });
+    );
 
     await logAudit({
       actorId: req.user.id,
@@ -612,11 +648,14 @@ router.get('/sessions/:sessionId/evidence-gallery', async (req, res, next) => {
       action: 'FACULTY_VIEWED_SESSION_EVIDENCE_GALLERY',
       entityType: 'attendance_session',
       entityId: sessionId,
-      metadata: { recordCount: items.length },
+      metadata: { recordCount: items.length, page, total },
       req,
     });
 
-    res.json({ items });
+    res.json({
+      items,
+      pagination: { page, limit, total, totalPages },
+    });
   } catch (err) {
     next(err);
   }
@@ -697,6 +736,24 @@ router.post('/sessions/:sessionId/manual-attendance', async (req, res, next) => 
       where: and(eq(attendanceSessions.id, sessionId), eq(attendanceSessions.teacherId, req.user.id)),
     });
     if (!session) return res.status(404).json({ error: 'Session not found' });
+
+    // M5: Ensure student actually belongs to the session's batch
+    const allocation = await db.query.batchSubjects.findFirst({
+      where: eq(batchSubjects.id, session.batchSubjectId),
+    });
+    const enrolledStudent = allocation
+      ? await db.query.students.findFirst({
+          where: and(
+            eq(students.userId, body.studentId),
+            eq(students.batchId, allocation.batchId)
+          ),
+        })
+      : null;
+    if (!enrolledStudent) {
+      return res.status(403).json({
+        error: 'Student is not enrolled in this session batch.',
+      });
+    }
 
     const existingRecord = await db.query.attendanceRecords.findFirst({
       where: and(

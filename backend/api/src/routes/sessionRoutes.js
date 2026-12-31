@@ -21,11 +21,18 @@ import {
   batches,
   subjects,
   classrooms,
+  calendarEvents,
   students,
   devices,
   users,
 } from '../db/schema.js';
-import { authenticate, requireRole, requireRegistrationCompleted } from '../middleware/auth.js';
+import {
+  authenticate,
+  requireRole,
+  requireRegistrationCompleted,
+  extractAuthToken,
+} from '../middleware/auth.js';
+import { logger } from '../utils/logger.js';
 import { verifyAppToken } from '../services/cryptoService.js';
 import { getSystemSettings } from '../services/systemSettingsService.js';
 import { evaluateGeofence } from '../services/geofenceService.js';
@@ -41,6 +48,8 @@ import { logAudit } from '../services/auditService.js';
 import { env } from '../config/env.js';
 
 const router = express.Router();
+const activeSseStreamsByTeacher = new Map();
+const MAX_SSE_STREAMS_PER_TEACHER = 5;
 
 /**
  * Helper to fetch full class metadata for a session and auto-expire if past expiresAt.
@@ -123,6 +132,27 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
       return res.status(403).json({
         error: 'You are not assigned to this batch-subject allocation.',
       });
+    }
+
+    if (body.classroomId) {
+      const room = await db.query.classrooms.findFirst({
+        where: eq(classrooms.id, body.classroomId),
+      });
+      if (!room) {
+        return res.status(404).json({ error: 'Selected classroom does not exist.' });
+      }
+    }
+
+    if (body.calendarEventId) {
+      const calEv = await db.query.calendarEvents.findFirst({
+        where: and(
+          eq(calendarEvents.id, body.calendarEventId),
+          eq(calendarEvents.teacherId, req.user.id)
+        ),
+      });
+      if (!calEv) {
+        return res.status(404).json({ error: 'Referenced calendar event not found.' });
+      }
     }
 
     const sessionPublicCode = `SESS-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
@@ -270,10 +300,7 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
  */
 router.get('/:code/qr-stream', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const rawToken =
-      authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-
+    const rawToken = extractAuthToken(req);
     if (!rawToken) return res.status(401).json({ error: 'Authentication required' });
 
     const payload = await verifyAppToken(rawToken);
@@ -282,8 +309,13 @@ router.get('/:code/qr-stream', async (req, res) => {
     const teacherUser = await db.query.users.findFirst({
       where: eq(users.id, payload.sub),
     });
-    if (!teacherUser || !teacherUser.isActive || teacherUser.role !== 'teacher') {
-      return res.status(401).json({ error: 'Account is inactive or unauthorized' });
+    if (
+      !teacherUser ||
+      !teacherUser.isActive ||
+      teacherUser.role !== 'teacher' ||
+      (payload.tv ?? 1) !== teacherUser.tokenVersion
+    ) {
+      return res.status(401).json({ error: 'Account is inactive, revoked, or unauthorized' });
     }
 
     const session = await loadAndRefreshSession(
@@ -293,6 +325,12 @@ router.get('/:code/qr-stream', async (req, res) => {
       return res.status(404).json({ error: 'Session not found' });
     }
 
+    const currentStreams = activeSseStreamsByTeacher.get(teacherUser.id) || 0;
+    if (currentStreams >= MAX_SSE_STREAMS_PER_TEACHER) {
+      return res.status(429).json({ error: 'Too many open live QR streams for this account.' });
+    }
+    activeSseStreamsByTeacher.set(teacherUser.id, currentStreams + 1);
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -300,69 +338,109 @@ router.get('/:code/qr-stream', async (req, res) => {
 
     let closed = false;
     let timerId = null;
+    let tickCount = 0;
+    let cachedSessionStatus = session.status;
+    let cachedExpiresAtMs = new Date(session.expiresAt).getTime();
+    let cachedSubmissionsCount = 0;
+    let cachedKeyInfo = null;
+
+    const cleanupStream = () => {
+      if (closed) return;
+      closed = true;
+      if (timerId) clearTimeout(timerId);
+      const count = activeSseStreamsByTeacher.get(teacherUser.id) || 1;
+      if (count <= 1) activeSseStreamsByTeacher.delete(teacherUser.id);
+      else activeSseStreamsByTeacher.set(teacherUser.id, count - 1);
+    };
 
     const pushState = async () => {
       if (closed) return;
-      const current = await loadAndRefreshSession(eq(attendanceSessions.id, session.id));
-      const nowMs = Date.now();
-      const remainingSeconds = Math.max(
-        0,
-        Math.ceil((new Date(current.expiresAt).getTime() - nowMs) / 1000)
-      );
-      const keyInfo =
-        current.status === 'active'
-          ? await getOrRotateSessionKey(current.id, current.keyRotationSeconds)
-          : null;
-      const settings = await getSystemSettings();
-      const activeQrPayload =
-        current.status === 'active'
-          ? settings.rotatingQrRequired
-            ? generateRotatingQrFrame(current.id, current.sessionPublicCode, nowMs).qrPayload
-            : `pwatt://session/${current.sessionPublicCode}`
-          : null;
-      const ultrasonicFrame =
-        current.status === 'active' ? generateUltrasonicFrame(current.id, nowMs) : null;
-      const [stats] = await db
-        .select({ count: sql`count(*)::int` })
-        .from(attendanceRecords)
-        .where(eq(attendanceRecords.sessionId, current.id));
+      try {
+        const nowMs = Date.now();
+        const remainingSeconds = Math.max(0, Math.ceil((cachedExpiresAtMs - nowMs) / 1000));
+        // Refresh DB status & submission count every 5 ticks (5s) or when timer hits 0
+        if (tickCount % 5 === 0 || remainingSeconds === 0) {
+          const current = await loadAndRefreshSession(eq(attendanceSessions.id, session.id));
+          if (!current || closed) {
+            cleanupStream();
+            res.end();
+            return;
+          }
+          cachedSessionStatus = current.status;
+          cachedExpiresAtMs = new Date(current.expiresAt).getTime();
+          const [stats] = await db
+            .select({ count: sql`count(*)::int` })
+            .from(attendanceRecords)
+            .where(eq(attendanceRecords.sessionId, current.id));
+          cachedSubmissionsCount = stats?.count ?? 0;
+        }
 
-      if (closed) return;
-      res.write(
-        `data: ${JSON.stringify({
-          status: current.status,
-          remainingSeconds,
-          qrPayload: activeQrPayload,
-          rotatingQrRequired: Boolean(settings.rotatingQrRequired),
-          ultrasonic: ultrasonicFrame
-            ? {
-                packetDigits: ultrasonicFrame.packetDigits,
-                freqs: ultrasonicFrame.freqs,
-                slot: ultrasonicFrame.slot,
-                slotMs: ultrasonicFrame.slotMs,
-              }
-            : null,
-          keyEpoch: keyInfo?.epoch ?? null,
-          secondsUntilRotation: keyInfo?.secondsUntilRotation ?? 0,
-          submissionsCount: stats?.count ?? 0,
-        })}\n\n`
-      );
+        const effectiveRemaining = Math.max(0, Math.ceil((cachedExpiresAtMs - nowMs) / 1000));
+        if (cachedSessionStatus === 'active' && (!cachedKeyInfo || cachedKeyInfo.secondsUntilRotation <= 1 || tickCount % 5 === 0)) {
+          cachedKeyInfo = await getOrRotateSessionKey(session.id, session.keyRotationSeconds);
+        } else if (cachedKeyInfo) {
+          cachedKeyInfo = {
+            ...cachedKeyInfo,
+            secondsUntilRotation: Math.max(1, cachedKeyInfo.secondsUntilRotation - 1),
+          };
+        }
 
-      if (current.status !== 'active') {
-        closed = true;
+        const settings = await getSystemSettings();
+        const activeQrPayload =
+          cachedSessionStatus === 'active'
+            ? settings.rotatingQrRequired
+              ? generateRotatingQrFrame(session.id, session.sessionPublicCode, nowMs).qrPayload
+              : `pwatt://session/${session.sessionPublicCode}`
+            : null;
+        const ultrasonicFrame =
+          cachedSessionStatus === 'active' ? generateUltrasonicFrame(session.id, nowMs) : null;
+
+        if (closed) return;
+        res.write(
+          `data: ${JSON.stringify({
+            status: cachedSessionStatus,
+            remainingSeconds: effectiveRemaining,
+            qrPayload: activeQrPayload,
+            rotatingQrRequired: Boolean(settings.rotatingQrRequired),
+            ultrasonic: ultrasonicFrame
+              ? {
+                  packetDigits: ultrasonicFrame.packetDigits,
+                  freqs: ultrasonicFrame.freqs,
+                  slot: ultrasonicFrame.slot,
+                  slotMs: ultrasonicFrame.slotMs,
+                }
+              : null,
+            keyEpoch: cachedKeyInfo?.epoch ?? null,
+            secondsUntilRotation: cachedKeyInfo?.secondsUntilRotation ?? 0,
+            submissionsCount: cachedSubmissionsCount,
+          })}\n\n`
+        );
+
+        tickCount += 1;
+
+        if (cachedSessionStatus !== 'active') {
+          cleanupStream();
+          res.end();
+          return;
+        }
+
+        // Align next tick to ~25ms past the next 1-second boundary so each QR frame gets its full scan window
+        const msToNextSlot = 1000 - (Date.now() % 1000) + 25;
+        timerId = setTimeout(() => {
+          pushState().catch((err) => {
+            logger.warn('SSE pushState failure', { error: err.message });
+            cleanupStream();
+            res.end();
+          });
+        }, msToNextSlot);
+      } catch (err) {
+        logger.warn('SSE pushState error', { error: err.message });
+        cleanupStream();
         res.end();
-        return;
       }
-
-      // Align next tick to ~25ms past the next 1-second boundary so each QR frame gets its full scan window
-      const msToNextSlot = 1000 - (Date.now() % 1000) + 25;
-      timerId = setTimeout(pushState, msToNextSlot);
     };
 
-    req.on('close', () => {
-      closed = true;
-      if (timerId) clearTimeout(timerId);
-    });
+    req.on('close', cleanupStream);
     await pushState();
   } catch {
     res.status(401).end();

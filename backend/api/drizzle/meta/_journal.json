@@ -50,6 +50,13 @@
       "when": 1798719234820,
       "tag": "0006_dashing_valkyrie",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798719797664,
+      "tag": "0007_security_and_perf_fixes",
+      "breakpoints": true
     }
   ]
 }

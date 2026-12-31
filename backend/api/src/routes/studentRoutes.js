@@ -4,7 +4,7 @@
  * - Mobile-Only Write APIs: Device key registration, facial enrollment, and cryptographic + biometric attendance submission
  */
 import express from 'express';
-import { eq, and, desc, asc, inArray, gte, lte, notInArray } from 'drizzle-orm';
+import { eq, and, or, desc, asc, inArray, gte, lte, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -33,6 +33,8 @@ import {
   computeSpkiDerSha256Hex,
   computeFramesHash,
 } from '../services/cryptoService.js';
+import { validateUploadedImageBase64 } from '../services/imageValidationService.js';
+import { verifyNativeAppAttestation } from '../services/attestationService.js';
 import {
   consumeAndVerifyChallenge,
   claimFreshFrameHash,
@@ -120,17 +122,27 @@ router.get('/dashboard', async (req, res, next) => {
       .from(attendanceSessions)
       .where(inArray(attendanceSessions.batchSubjectId, allocationIds));
 
-    const myRecords = await db
-      .select({
-        sessionId: attendanceRecords.sessionId,
-        status: attendanceRecords.status,
-      })
-      .from(attendanceRecords)
-      .where(eq(attendanceRecords.studentId, req.user.id));
+    const sessionIds = sessionsList.map((s) => s.id);
+    const myRecords =
+      sessionIds.length > 0
+        ? await db
+            .select({
+              sessionId: attendanceRecords.sessionId,
+              status: attendanceRecords.status,
+            })
+            .from(attendanceRecords)
+            .where(
+              and(
+                eq(attendanceRecords.studentId, req.user.id),
+                inArray(attendanceRecords.sessionId, sessionIds)
+              )
+            )
+        : [];
 
     const recordBySession = new Map(myRecords.map((r) => [r.sessionId, r.status]));
 
     let overallAttended = 0;
+    let overallPendingOrFlagged = 0;
     let overallTotal = 0;
 
     const courses = allocations.map((alloc) => {
@@ -168,6 +180,7 @@ router.get('/dashboard', async (req, res, next) => {
       }
 
       overallAttended += attended;
+      overallPendingOrFlagged += pendingOrFlagged;
       overallTotal += countedSessions;
 
       return {
@@ -186,7 +199,7 @@ router.get('/dashboard', async (req, res, next) => {
       };
     });
 
-    const overallMissed = Math.max(0, overallTotal - overallAttended);
+    const overallMissed = Math.max(0, overallTotal - overallAttended - overallPendingOrFlagged);
     const overallPercentage =
       overallTotal > 0 ? Number(((overallAttended / overallTotal) * 100).toFixed(1)) : 0;
 
@@ -202,6 +215,7 @@ router.get('/dashboard', async (req, res, next) => {
       overall: {
         attended: overallAttended,
         missed: overallMissed,
+        pendingOrFlagged: overallPendingOrFlagged,
         totalSessions: overallTotal,
         percentage: overallPercentage,
       },
@@ -256,19 +270,28 @@ router.get('/subjects/:batchSubjectId/history', async (req, res, next) => {
       .where(eq(attendanceSessions.batchSubjectId, batchSubjectId))
       .orderBy(desc(attendanceSessions.startedAt));
 
-    const records = await db
-      .select({
-        sessionId: attendanceRecords.sessionId,
-        status: attendanceRecords.status,
-        submissionMethod: attendanceRecords.submissionMethod,
-        faceConfidence: attendanceRecords.faceConfidence,
-        environmentConfidence: attendanceRecords.environmentConfidence,
-        livenessPassed: attendanceRecords.livenessPassed,
-        submittedAt: attendanceRecords.submittedAt,
-        reviewNotes: attendanceRecords.reviewNotes,
-      })
-      .from(attendanceRecords)
-      .where(eq(attendanceRecords.studentId, req.user.id));
+    const historySessionIds = sessions.map((s) => s.id);
+    const records =
+      historySessionIds.length > 0
+        ? await db
+            .select({
+              sessionId: attendanceRecords.sessionId,
+              status: attendanceRecords.status,
+              submissionMethod: attendanceRecords.submissionMethod,
+              faceConfidence: attendanceRecords.faceConfidence,
+              environmentConfidence: attendanceRecords.environmentConfidence,
+              livenessPassed: attendanceRecords.livenessPassed,
+              submittedAt: attendanceRecords.submittedAt,
+              reviewNotes: attendanceRecords.reviewNotes,
+            })
+            .from(attendanceRecords)
+            .where(
+              and(
+                eq(attendanceRecords.studentId, req.user.id),
+                inArray(attendanceRecords.sessionId, historySessionIds)
+              )
+            )
+        : [];
 
     const recordMap = new Map(records.map((r) => [r.sessionId, r]));
 
@@ -626,11 +649,17 @@ router.post('/device/register', async (req, res, next) => {
     }
 
     const publicKeyPem = normalizePublicKeyToPem(body.publicKey, body.keyAlgorithm);
-    const attestationStatus = body.attestationToken
-      ? 'token_provided_pending_verify'
-      : body.deviceIntegrity
-        ? 'integrity_checked_ed25519'
-        : 'key_bound';
+    const attestation = await verifyNativeAppAttestation({
+      platform: body.platform,
+      attestationToken: body.attestationToken,
+    });
+    if (!attestation.ok) {
+      return res.status(403).json({
+        error: attestation.error || 'App attestation verification failed.',
+        code: 'ATTESTATION_FAILED',
+      });
+    }
+    const attestationStatus = attestation.status;
 
     const created = await db.transaction(async (tx) => {
       const existingInTx = await tx.query.devices.findFirst({
@@ -639,6 +668,23 @@ router.post('/device/register', async (req, res, next) => {
       if (existingInTx) {
         const conflict = new Error(
           'You already have an active registered device. Request an admin-approved device replacement first.'
+        );
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+
+      const duplicateHardware = await tx.query.devices.findFirst({
+        where: and(
+          eq(devices.status, 'active'),
+          or(
+            eq(devices.publicKeyPem, publicKeyPem),
+            eq(devices.deviceFingerprint, body.deviceFingerprint)
+          )
+        ),
+      });
+      if (duplicateHardware) {
+        const conflict = new Error(
+          'This device or hardware key is already bound to another active student account.'
         );
         conflict.statusCode = 409;
         throw conflict;
@@ -732,7 +778,9 @@ router.post('/device/reset-request', async (req, res, next) => {
 
 // --- Facial Biometric Enrollment & Withdrawal ---
 
-router.post('/biometrics/enroll', async (req, res, next) => {
+const largeUploadParser = express.json({ limit: '12mb' });
+
+router.post('/biometrics/enroll', largeUploadParser, async (req, res, next) => {
   try {
     if (req.headers['x-client-platform'] !== 'mobile-app' || req.authClientType !== 'mobile') {
       return res.status(403).json({
@@ -755,6 +803,25 @@ router.post('/biometrics/enroll', async (req, res, next) => {
       });
     }
 
+    // H4: Prevent self-service face replacement unless an Admin has reset the template
+    const existingTemplate = await db.query.biometricTemplates.findFirst({
+      where: eq(biometricTemplates.studentId, req.user.id),
+    });
+    if (existingTemplate || studentRow.faceEnrolled) {
+      return res.status(409).json({
+        error:
+          'Your facial template is already enrolled and locked. Ask an Administrator to reset your biometric enrollment if you need to re-enroll.',
+        code: 'FACE_ALREADY_ENROLLED',
+      });
+    }
+
+    for (const imgB64 of body.imagesBase64) {
+      const check = await validateUploadedImageBase64(imgB64);
+      if (!check.ok) {
+        return res.status(400).json({ error: 'Invalid photo' });
+      }
+    }
+
     // Generate facial embedding in the isolated ML service (raw frames discarded immediately)
     const mlRes = await enrollFaceEmbedding(body.imagesBase64);
 
@@ -770,41 +837,31 @@ router.post('/biometrics/enroll', async (req, res, next) => {
     );
 
     await db.transaction(async (tx) => {
-      await tx
-        .insert(biometricTemplates)
-        .values({
-          studentId: req.user.id,
-          encryptedEmbedding: encrypted.ciphertext,
-          iv: encrypted.iv,
-          authTag: encrypted.authTag,
-          encryptedBaselineEmbedding: encrypted.ciphertext,
-          baselineIv: encrypted.iv,
-          baselineAuthTag: encrypted.authTag,
-          samplesCount: 1,
-          keyVersion: 'v1',
-          modelName: mlRes.model_name,
-          embeddingDim: mlRes.embedding_dim,
-          qualityScore: mlRes.quality_score,
-          retentionExpiresAt,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: biometricTemplates.studentId,
-          set: {
-            encryptedEmbedding: encrypted.ciphertext,
-            iv: encrypted.iv,
-            authTag: encrypted.authTag,
-            encryptedBaselineEmbedding: encrypted.ciphertext,
-            baselineIv: encrypted.iv,
-            baselineAuthTag: encrypted.authTag,
-            samplesCount: 1,
-            modelName: mlRes.model_name,
-            embeddingDim: mlRes.embedding_dim,
-            qualityScore: mlRes.quality_score,
-            retentionExpiresAt,
-            updatedAt: now,
-          },
-        });
+      const recheck = await tx.query.biometricTemplates.findFirst({
+        where: eq(biometricTemplates.studentId, req.user.id),
+      });
+      if (recheck) {
+        const conflict = new Error('Facial template is already enrolled.');
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+
+      await tx.insert(biometricTemplates).values({
+        studentId: req.user.id,
+        encryptedEmbedding: encrypted.ciphertext,
+        iv: encrypted.iv,
+        authTag: encrypted.authTag,
+        encryptedBaselineEmbedding: encrypted.ciphertext,
+        baselineIv: encrypted.iv,
+        baselineAuthTag: encrypted.authTag,
+        samplesCount: 1,
+        keyVersion: 'v1',
+        modelName: mlRes.model_name,
+        embeddingDim: mlRes.embedding_dim,
+        qualityScore: mlRes.quality_score,
+        retentionExpiresAt,
+        updatedAt: now,
+      });
 
       await tx
         .update(students)
@@ -874,7 +931,66 @@ router.post('/biometrics/withdraw', async (req, res, next) => {
 
 // --- Mobile-Only Attendance Submission ---
 
-router.post('/attendance/submit', async (req, res, next) => {
+async function saveAttendanceRecordWithEvidence({
+  recordValues,
+  primaryFrameBase64,
+  evidenceExpiresAt,
+}) {
+  return db.transaction(async (tx) => {
+    const [inserted] = await tx.insert(attendanceRecords).values(recordValues).returning();
+    if (primaryFrameBase64 && evidenceExpiresAt) {
+      const rawImage = primaryFrameBase64.includes(',')
+        ? primaryFrameBase64.split(',', 2)[1]
+        : primaryFrameBase64;
+      const encryptedImg = encryptAESGCM(rawImage, env.EVIDENCE_ENCRYPTION_KEY);
+
+      await tx.insert(attendanceEvidence).values({
+        recordId: inserted.id,
+        encryptedImage: encryptedImg.ciphertext,
+        iv: encryptedImg.iv,
+        authTag: encryptedImg.authTag,
+        mimeType: 'image/jpeg',
+        expiresAt: evidenceExpiresAt,
+      });
+
+      const [updated] = await tx
+        .update(attendanceRecords)
+        .set({ evidenceReferenceId: inserted.id })
+        .where(eq(attendanceRecords.id, inserted.id))
+        .returning();
+      return updated || inserted;
+    }
+    return inserted;
+  });
+}
+
+function formatRecordResponse(record) {
+  return {
+    record: {
+      id: record.id,
+      status: record.status,
+      riskLevel: record.riskLevel,
+      riskFlags: record.riskFlags,
+      signals: {
+        qrValid: record.qrValid,
+        deviceSignatureValid: record.deviceSignatureValid,
+        gpsVerified: record.gpsVerified,
+        gpsDistanceMeters: record.gpsDistanceMeters,
+        ultrasonicVerified: record.ultrasonicVerified,
+        ultrasonicConfidence: record.ultrasonicConfidence,
+        faceMatched: record.faceMatched,
+        faceConfidence: record.faceConfidence,
+        environmentMatched: record.environmentMatched,
+        environmentConfidence: record.environmentConfidence,
+        livenessPassed: record.livenessPassed,
+        livenessScore: record.livenessScore,
+      },
+      submittedAt: record.submittedAt,
+    },
+  };
+}
+
+router.post('/attendance/submit', largeUploadParser, async (req, res, next) => {
   try {
     // Enforce Mobile App only attendance marking (client header + mobile-scoped JWT)
     if (req.headers['x-client-platform'] !== 'mobile-app' || req.authClientType !== 'mobile') {
@@ -1074,8 +1190,8 @@ router.post('/attendance/submit', async (req, res, next) => {
       });
     }
 
-    const latFixed = Number(body.location.latitude).toFixed(5);
-    const lngFixed = Number(body.location.longitude).toFixed(5);
+    const latFixed = body.location ? Number(body.location.latitude).toFixed(5) : '0.00000';
+    const lngFixed = body.location ? Number(body.location.longitude).toFixed(5) : '0.00000';
     const signedMessage = `${body.challengeId}:${body.nonce}:${session.id}:${body.signedTimestamp}:${computedFramesHash}:${latFixed}:${lngFixed}`;
     const deviceSignatureValid = verifyDeviceSignature({
       publicKeyPem: device.publicKeyPem,
@@ -1105,24 +1221,30 @@ router.post('/attendance/submit', async (req, res, next) => {
     const resolvedUltrasonicConfidence =
       challengeResult.challenge.ultrasonicConfidence ?? null;
 
-    if (!settings.mlVerificationEnabled) {
-      // Testing / Manual Photo Gallery Mode:
-      // Skip Python ML verification, mark attendance Present ('approved') by default,
-      // and retain encrypted live verification photo so faculty can review & mark Absent if needed.
-      const shouldStoreEvidence = Boolean(body.framesBase64[0]);
-      const evidenceExpiresAt = shouldStoreEvidence
-        ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
-        : null;
+    // C2 / H5: Decode & verify every uploaded frame via sharp before storing or sending to ML
+    for (const frameB64 of body.framesBase64) {
+      const check = await validateUploadedImageBase64(frameB64);
+      if (!check.ok) {
+        return res.status(400).json({ error: 'Invalid photo' });
+      }
+    }
 
-      const [record] = await db
-        .insert(attendanceRecords)
-        .values({
+    if (!settings.mlVerificationEnabled) {
+      // Manual Photo Gallery Mode (ML off):
+      // Save submission as 'pending' (never auto-'approved' without verification)
+      // and retain encrypted photo for faculty review inside a single DB transaction.
+      const evidenceExpiresAt = new Date(
+        Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000
+      );
+
+      const record = await saveAttendanceRecordWithEvidence({
+        recordValues: {
           sessionId: session.id,
           studentId: req.user.id,
           deviceId: device.id,
           challengeId: body.challengeId,
           challengeKeyEpoch: challengeResult.challenge.keyEpoch,
-          status: 'approved',
+          status: 'pending',
           submissionMethod: 'mobile_photo_review',
           qrValid: true,
           deviceSignatureValid: true,
@@ -1140,29 +1262,10 @@ router.post('/attendance/submit', async (req, res, next) => {
           riskLevel: 'low',
           riskFlags: ['ml_verification_disabled_by_admin'],
           evidenceExpiresAt,
-        })
-        .returning();
-
-      if (shouldStoreEvidence && evidenceExpiresAt) {
-        const rawImage = body.framesBase64[0].includes(',')
-          ? body.framesBase64[0].split(',', 2)[1]
-          : body.framesBase64[0];
-        const encryptedImg = encryptAESGCM(rawImage, env.BIOMETRIC_ENCRYPTION_KEY);
-
-        await db.insert(attendanceEvidence).values({
-          recordId: record.id,
-          encryptedImage: encryptedImg.ciphertext,
-          iv: encryptedImg.iv,
-          authTag: encryptedImg.authTag,
-          mimeType: 'image/jpeg',
-          expiresAt: evidenceExpiresAt,
-        });
-
-        await db
-          .update(attendanceRecords)
-          .set({ evidenceReferenceId: record.id })
-          .where(eq(attendanceRecords.id, record.id));
-      }
+        },
+        primaryFrameBase64: body.framesBase64[0],
+        evidenceExpiresAt,
+      });
 
       await logAudit({
         actorId: req.user.id,
@@ -1177,37 +1280,66 @@ router.post('/attendance/submit', async (req, res, next) => {
         req,
       });
 
-      return res.status(201).json({
-        record: {
-          id: record.id,
-          status: record.status,
-          riskLevel: record.riskLevel,
-          riskFlags: record.riskFlags,
-          signals: {
-            qrValid: record.qrValid,
-            deviceSignatureValid: record.deviceSignatureValid,
-            gpsVerified: record.gpsVerified,
-            gpsDistanceMeters: record.gpsDistanceMeters,
-            ultrasonicVerified: record.ultrasonicVerified,
-            ultrasonicConfidence: record.ultrasonicConfidence,
-            faceMatched: record.faceMatched,
-            faceConfidence: record.faceConfidence,
-            environmentMatched: record.environmentMatched,
-            environmentConfidence: record.environmentConfidence,
-            livenessPassed: record.livenessPassed,
-            livenessScore: record.livenessScore,
-          },
-          submittedAt: record.submittedAt,
-        },
-      });
+      return res.status(201).json(formatRecordResponse(record));
     }
 
     // 6. Fetch & decrypt enrolled biometric embedding (ML Verification Enabled)
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
     const biometric = await db.query.biometricTemplates.findFirst({
       where: eq(biometricTemplates.studentId, req.user.id),
     });
 
     if (!biometric) {
+      // L1: Route students in alternativeVerificationMode to manual faculty review instead of blocking
+      if (studentRow?.alternativeVerificationMode) {
+        const evidenceExpiresAt = new Date(
+          Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000
+        );
+        const record = await saveAttendanceRecordWithEvidence({
+          recordValues: {
+            sessionId: session.id,
+            studentId: req.user.id,
+            deviceId: device.id,
+            challengeId: body.challengeId,
+            challengeKeyEpoch: challengeResult.challenge.keyEpoch,
+            status: 'pending',
+            submissionMethod: 'mobile_alternative_manual',
+            qrValid: true,
+            deviceSignatureValid: true,
+            gpsVerified: resolvedGpsVerified,
+            gpsDistanceMeters: resolvedGpsDistance,
+            ultrasonicVerified: resolvedUltrasonicVerified,
+            ultrasonicConfidence: resolvedUltrasonicConfidence,
+            faceMatched: null,
+            faceConfidence: null,
+            environmentMatched: null,
+            environmentConfidence: null,
+            livenessPassed: null,
+            livenessScore: null,
+            livenessChallengeType: challengeResult.challenge.livenessChallenge,
+            riskLevel: 'medium',
+            riskFlags: ['alternative_manual_verification_requested'],
+            evidenceExpiresAt,
+          },
+          primaryFrameBase64: body.framesBase64[0],
+          evidenceExpiresAt,
+        });
+
+        await logAudit({
+          actorId: req.user.id,
+          actorRole: 'student',
+          action: 'ATTENDANCE_SUBMITTED_ALTERNATIVE_MANUAL',
+          entityType: 'attendance_record',
+          entityId: record.id,
+          metadata: { sessionId: session.id },
+          req,
+        });
+
+        return res.status(201).json(formatRecordResponse(record));
+      }
+
       return res.status(400).json({
         error: 'No enrolled facial embedding found. Enroll your face in Profile first.',
       });
@@ -1262,15 +1394,13 @@ router.post('/attendance/submit', async (req, res, next) => {
     }
 
     // Store encrypted verification snapshot for ALL mobile submissions (present, flagged, rejected)
-    // so faculty can visually review every student in the session photo gallery.
-    const shouldStoreEvidence = Boolean(body.framesBase64[0]);
-    const evidenceExpiresAt = shouldStoreEvidence
-      ? new Date(Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000)
-      : null;
+    // inside a single transaction so faculty can visually review every student.
+    const evidenceExpiresAt = new Date(
+      Date.now() + env.EVIDENCE_RETENTION_HOURS * 3600 * 1000
+    );
 
-    const [record] = await db
-      .insert(attendanceRecords)
-      .values({
+    const record = await saveAttendanceRecordWithEvidence({
+      recordValues: {
         sessionId: session.id,
         studentId: req.user.id,
         deviceId: device.id,
@@ -1296,29 +1426,10 @@ router.post('/attendance/submit', async (req, res, next) => {
         riskLevel: policy.riskLevel,
         riskFlags: policy.riskFlags,
         evidenceExpiresAt,
-      })
-      .returning();
-
-    if (shouldStoreEvidence && evidenceExpiresAt) {
-      const rawImage = body.framesBase64[0].includes(',')
-        ? body.framesBase64[0].split(',', 2)[1]
-        : body.framesBase64[0];
-      const encryptedImg = encryptAESGCM(rawImage, env.BIOMETRIC_ENCRYPTION_KEY);
-
-      await db.insert(attendanceEvidence).values({
-        recordId: record.id,
-        encryptedImage: encryptedImg.ciphertext,
-        iv: encryptedImg.iv,
-        authTag: encryptedImg.authTag,
-        mimeType: 'image/jpeg',
-        expiresAt: evidenceExpiresAt,
-      });
-
-      await db
-        .update(attendanceRecords)
-        .set({ evidenceReferenceId: record.id })
-        .where(eq(attendanceRecords.id, record.id));
-    }
+      },
+      primaryFrameBase64: body.framesBase64[0],
+      evidenceExpiresAt,
+    });
 
     await logAudit({
       actorId: req.user.id,
@@ -1337,29 +1448,7 @@ router.post('/attendance/submit', async (req, res, next) => {
       req,
     });
 
-    res.status(201).json({
-      record: {
-        id: record.id,
-        status: record.status,
-        riskLevel: record.riskLevel,
-        riskFlags: record.riskFlags,
-        signals: {
-          qrValid: record.qrValid,
-          deviceSignatureValid: record.deviceSignatureValid,
-          gpsVerified: record.gpsVerified,
-          gpsDistanceMeters: record.gpsDistanceMeters,
-          ultrasonicVerified: record.ultrasonicVerified,
-          ultrasonicConfidence: record.ultrasonicConfidence,
-          faceMatched: record.faceMatched,
-          faceConfidence: record.faceConfidence,
-          environmentMatched: record.environmentMatched,
-          environmentConfidence: record.environmentConfidence,
-          livenessPassed: record.livenessPassed,
-          livenessScore: record.livenessScore,
-        },
-        submittedAt: record.submittedAt,
-      },
-    });
+    res.status(201).json(formatRecordResponse(record));
   } catch (err) {
     next(err);
   }

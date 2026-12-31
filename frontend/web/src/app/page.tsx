@@ -27,7 +27,7 @@ export default function HomePage() {
     try {
       const redirectUri = `${window.location.origin}/auth/callback`;
       const res = await apiFetch<{ url: string }>(
-        `/api/v1/auth/google/url?includeCalendar=${includeCalendar}&state=${roleHint}&redirectUri=${encodeURIComponent(
+        `/api/v1/auth/google/url?includeCalendar=${includeCalendar}&roleHint=${roleHint}&redirectUri=${encodeURIComponent(
           redirectUri
         )}`
       );
@@ -61,7 +61,7 @@ export default function HomePage() {
           <button
             type="button"
             disabled={redirecting}
-            onClick={() => startGoogleOAuth(true, 'student')}
+            onClick={() => startGoogleOAuth(false, 'student')}
             className="flex w-full items-center justify-center gap-2.5 rounded-xl bg-slate-900 px-5 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60"
           >
             <Users className="h-4 w-4" />

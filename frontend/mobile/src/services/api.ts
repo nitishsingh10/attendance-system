@@ -7,6 +7,28 @@ import * as SecureStore from 'expo-secure-store';
 
 export const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://127.0.0.1:4000';
 const JWT_STORE = 'pw_att_student_jwt';
+const PKCE_VERIFIER_STORE = 'pw_att_pkce_verifier';
+
+export async function getPkceCodeVerifier(): Promise<string | null> {
+  if (Platform.OS === 'web') {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(PKCE_VERIFIER_STORE) : null;
+  }
+  return SecureStore.getItemAsync(PKCE_VERIFIER_STORE);
+}
+
+export async function setPkceCodeVerifier(verifier: string | null): Promise<void> {
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined') return;
+    if (verifier) window.sessionStorage.setItem(PKCE_VERIFIER_STORE, verifier);
+    else window.sessionStorage.removeItem(PKCE_VERIFIER_STORE);
+    return;
+  }
+  if (verifier) {
+    await SecureStore.setItemAsync(PKCE_VERIFIER_STORE, verifier);
+  } else {
+    await SecureStore.deleteItemAsync(PKCE_VERIFIER_STORE);
+  }
+}
 
 export async function getAuthToken(): Promise<string | null> {
   if (Platform.OS === 'web') {

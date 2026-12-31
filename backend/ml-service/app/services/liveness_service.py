@@ -141,7 +141,7 @@ class LivenessService:
 
         combined_score = round(0.55 * passive_score + 0.45 * temporal_score, 4)
         passed = combined_score >= settings.liveness_pass_threshold and (
-            challenge is None or challenge_verified or len(frames) >= 2
+            challenge is None or challenge_verified
         )
 
         return {

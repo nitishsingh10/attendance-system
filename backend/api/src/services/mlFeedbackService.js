@@ -196,7 +196,7 @@ export async function processFacultyFeedback({
             iv: evidence.iv,
             authTag: evidence.authTag,
           },
-          env.BIOMETRIC_ENCRYPTION_KEY
+          env.EVIDENCE_ENCRYPTION_KEY
         );
 
         // 1. EMA Facial Template Adaptation (if student has a yunet+sface-onnx template)

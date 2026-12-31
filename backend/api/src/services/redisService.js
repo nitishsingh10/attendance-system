@@ -290,3 +290,36 @@ export async function recordFailedVerificationAttempt(sessionId, studentId) {
   }
   return count;
 }
+
+/**
+ * Stores a short-lived single-use mobile OAuth exchange code bound to a PKCE S256 challenge.
+ */
+export async function storeMobileAuthCode({
+  code,
+  token,
+  user,
+  requiresRegistration,
+  codeChallenge,
+}) {
+  const payload = JSON.stringify({
+    token,
+    user,
+    requiresRegistration: Boolean(requiresRegistration),
+    codeChallenge,
+  });
+  await redis.set(`oauth:mobile_code:${code}`, payload, 'EX', 120);
+}
+
+/**
+ * Atomically consumes a single-use mobile OAuth exchange code from Redis.
+ */
+export async function consumeMobileAuthCode(code) {
+  if (!code || typeof code !== 'string') return null;
+  const raw = await redis.getdel(`oauth:mobile_code:${code}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}

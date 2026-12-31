@@ -12,21 +12,20 @@ function CallbackInner() {
 
   useEffect(() => {
     const code = searchParams.get('code');
-    const state = searchParams.get('state');
-    const roleHint = state === 'teacher' ? 'teacher' : state === 'student' ? 'student' : undefined;
+    const state = searchParams.get('state') || '';
     const oauthError = searchParams.get('error');
 
     if (oauthError) {
       setError(`Google sign-in returned error: ${oauthError}`);
       return;
     }
-    if (!code) {
-      setError('Missing authorization code from Google OAuth callback.');
+    if (!code || !state) {
+      setError('Missing authorization code or CSRF state from Google OAuth callback.');
       return;
     }
 
     const redirectUri = `${window.location.origin}/auth/callback`;
-    loginWithGoogleCode(code, redirectUri, roleHint)
+    loginWithGoogleCode(code, state, redirectUri)
       .then(({ user, requiresRegistration }) => {
         if (user.role === 'admin') router.replace('/admin');
         else if (user.role === 'teacher') router.replace('/teacher');

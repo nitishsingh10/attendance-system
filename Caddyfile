@@ -1,0 +1,32 @@
+{
+	email {$ADMIN_EMAIL:connect@nitishsingh.in}
+}
+
+{$API_DOMAIN:localhost} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# SSE stream requires immediate flushing without response buffering
+	@sse path /api/v1/sessions/*/qr-stream
+	handle @sse {
+		reverse_proxy api:4000 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	request_body {
+		max_size 15MB
+	}
+
+	reverse_proxy api:4000 {
+		header_up X-Real-IP {remote_host}
+	}
+}

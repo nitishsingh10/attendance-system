@@ -19,6 +19,7 @@ import {
   PinchZoomContainer,
 } from '@/components/CameraControlsOverlay';
 import { mobileFetch } from '@/services/api';
+import { resizeCapturedPhotoBase64 } from '@/services/imageResize';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 export default function EnrollFaceScreen() {
@@ -41,11 +42,12 @@ export default function EnrollFaceScreen() {
       const frames: string[] = [];
       for (let i = 0; i < 3; i += 1) {
         const photo = await cameraRef.current.takePictureAsync({
-          base64: true,
-          quality: 0.65,
+          base64: false,
+          quality: 0.72,
           shutterSound: false,
         });
-        if (photo?.base64) frames.push(photo.base64);
+        const resizedB64 = photo ? await resizeCapturedPhotoBase64(photo) : null;
+        if (resizedB64) frames.push(resizedB64);
         if (i < 2) await new Promise((r) => setTimeout(r, 350));
       }
 

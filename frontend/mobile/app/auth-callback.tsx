@@ -2,11 +2,12 @@ import React, { useEffect, useState } from 'react';
 import { View, Text, ActivityIndicator, TouchableOpacity, StyleSheet } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Colors } from '@/theme/colors';
+import { getPkceCodeVerifier, mobileFetch, setPkceCodeVerifier } from '@/services/api';
 import { useMobileAuth } from '@/context/MobileAuthContext';
 
 export default function MobileAuthCallbackScreen() {
   const params = useLocalSearchParams<{
-    token?: string;
+    code?: string;
     requiresRegistration?: string;
     error?: string;
   }>();
@@ -16,21 +17,35 @@ export default function MobileAuthCallbackScreen() {
 
   useEffect(() => {
     if (params.error) {
+      setPkceCodeVerifier(null).catch(() => null);
       setErrMsg(String(params.error));
       return;
     }
-    if (!params.token) {
-      setErrMsg('No authentication token returned.');
+    if (!params.code) {
+      setErrMsg('No authorization code returned.');
       return;
     }
 
-    completeExternalLogin(String(params.token))
-      .then(() => {
-        const needsReg = params.requiresRegistration === 'true';
-        router.replace(needsReg ? '/(auth)/register' : '/(tabs)/home');
-      })
-      .catch((e) => setErrMsg(e instanceof Error ? e.message : 'Sign-in failed'));
-  }, [params.token, params.requiresRegistration, params.error, completeExternalLogin, router]);
+    (async () => {
+      const codeVerifier = await getPkceCodeVerifier();
+      if (!codeVerifier) {
+        throw new Error('Missing PKCE session verifier. Please sign in again.');
+      }
+      const exchanged = await mobileFetch<{
+        token: string;
+        requiresRegistration: boolean;
+      }>('/api/v1/auth/mobile/exchange', {
+        method: 'POST',
+        body: JSON.stringify({ code: String(params.code), codeVerifier }),
+      });
+      await setPkceCodeVerifier(null);
+      await completeExternalLogin(exchanged.token);
+      router.replace(exchanged.requiresRegistration ? '/(auth)/register' : '/(tabs)/home');
+    })().catch((e) => {
+      setPkceCodeVerifier(null).catch(() => null);
+      setErrMsg(e instanceof Error ? e.message : 'Sign-in failed');
+    });
+  }, [params.code, params.requiresRegistration, params.error, completeExternalLogin, router]);
 
   return (
     <View style={styles.container}>

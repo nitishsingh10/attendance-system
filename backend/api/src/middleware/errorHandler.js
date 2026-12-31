@@ -35,6 +35,21 @@ export function globalErrorHandler(err, req, res, _next) {
     });
   }
 
+  // PostgreSQL foreign key constraint violation
+  if (err?.code === '23503') {
+    return res.status(400).json({
+      error: 'Referenced resource does not exist.',
+      requestId: req.requestId,
+    });
+  }
+
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: 'Request body exceeds maximum allowed size.',
+      requestId: req.requestId,
+    });
+  }
+
   const statusCode = err.statusCode || err.status || 500;
   if (statusCode >= 500) {
     logger.error('Unhandled server error', {

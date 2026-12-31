@@ -14,6 +14,7 @@ __pycache__/
 .next/
 dist/
 .expo/
+.gradle/
 
 # ML Runtime Weights & Classroom Data (keep directory structure, ignore binaries)
 backend/ml-service/data/models/*.onnx
@@ -21,3 +22,6 @@ backend/ml-service/data/classrooms/*/references.json
 
 # OS
 .DS_Store
+
+# docs
+docs/*.pdf

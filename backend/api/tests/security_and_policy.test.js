@@ -35,8 +35,15 @@ import {
   verifyRotatingQrToken,
   issueAttendanceChallenge,
   consumeAndVerifyChallenge,
+  storeMobileAuthCode,
+  consumeMobileAuthCode,
   redis,
 } from '../src/services/redisService.js';
+import {
+  validateUploadedImageBase64,
+  createThumbnailBase64,
+} from '../src/services/imageValidationService.js';
+import sharp from 'sharp';
 
 test.after(async () => {
   await redis.quit();
@@ -415,33 +422,118 @@ test('Near-ultrasonic 18.2-19.6 kHz HMAC frames validate within 5.5s and include
   assert.equal(verifyUltrasonicCode(sessionId, bad, t0 + 500).valid, false);
 });
 
-test('Mobile OAuth returnUrl validation blocks open redirects and JWT clientType binds mobile vs web', async () => {
-  assert.equal(isValidMobileReturnUrl('pwatt://auth-callback'), true);
-  assert.equal(isValidMobileReturnUrl('exp://192.168.1.10:8081/--/auth-callback'), true);
-  assert.equal(isValidMobileReturnUrl('http://localhost:8081/auth-callback'), true);
-  assert.equal(isValidMobileReturnUrl('http://127.0.0.1:8081/auth-callback'), true);
+test('Mobile OAuth returnUrl validation blocks open redirects, prod exp://, and binds JWT tokenVersion & clientType', async () => {
+  assert.equal(isValidMobileReturnUrl('pwatt://auth-callback', { allowDevSchemes: false }), true);
+  assert.equal(isValidMobileReturnUrl('pwatt://other-app', { allowDevSchemes: false }), false);
+  assert.equal(
+    isValidMobileReturnUrl('exp://192.168.1.10:8081/--/auth-callback', { allowDevSchemes: false }),
+    false
+  );
+  assert.equal(
+    isValidMobileReturnUrl('http://localhost:8081/auth-callback', { allowDevSchemes: false }),
+    false
+  );
+
+  // Dev schemes allowed when explicitly enabled
+  assert.equal(
+    isValidMobileReturnUrl('exp://192.168.1.10:8081/--/auth-callback', { allowDevSchemes: true }),
+    true
+  );
+  assert.equal(
+    isValidMobileReturnUrl('http://localhost:8081/auth-callback', { allowDevSchemes: true }),
+    true
+  );
+  assert.equal(
+    isValidMobileReturnUrl('http://127.0.0.1:8081/auth-callback', { allowDevSchemes: true }),
+    true
+  );
 
   // Open redirect / phishing hostnames & credentials must be rejected
-  assert.equal(isValidMobileReturnUrl('http://localhost.attacker.com/steal'), false);
-  assert.equal(isValidMobileReturnUrl('http://localhost@attacker.com/steal'), false);
-  assert.equal(isValidMobileReturnUrl('https://evil.example/callback'), false);
-  assert.equal(isValidMobileReturnUrl('javascript:alert(1)'), false);
+  assert.equal(isValidMobileReturnUrl('http://localhost.attacker.com/steal', { allowDevSchemes: true }), false);
+  assert.equal(isValidMobileReturnUrl('http://localhost@attacker.com/steal', { allowDevSchemes: true }), false);
+  assert.equal(isValidMobileReturnUrl('https://evil.example/callback', { allowDevSchemes: true }), false);
+  assert.equal(isValidMobileReturnUrl('javascript:alert(1)', { allowDevSchemes: true }), false);
 
   const mobileJwt = await issueAppToken({
     sub: 'user-1',
     email: 's@pwioi.com',
     role: 'student',
     clientType: 'mobile',
+    tokenVersion: 3,
   });
   const webJwt = await issueAppToken({
     sub: 'user-1',
     email: 's@pwioi.com',
     role: 'student',
     clientType: 'web',
+    tokenVersion: 1,
   });
 
   const decodedMobile = await verifyAppToken(mobileJwt);
   const decodedWeb = await verifyAppToken(webJwt);
   assert.equal(decodedMobile.clientType, 'mobile');
+  assert.equal(decodedMobile.tv, 3);
   assert.equal(decodedWeb.clientType, 'web');
+  assert.equal(decodedWeb.tv, 1);
+});
+
+test('PKCE mobile auth code is single-use via Redis GETDEL', async () => {
+  const code = `test-code-${crypto.randomBytes(12).toString('hex')}`;
+  await storeMobileAuthCode({
+    code,
+    token: 'jwt-123',
+    user: { id: 'u1', role: 'student' },
+    requiresRegistration: false,
+    codeChallenge: 'challenge-abc',
+  });
+  const first = await consumeMobileAuthCode(code);
+  assert.equal(first?.token, 'jwt-123');
+  assert.equal(first?.codeChallenge, 'challenge-abc');
+  const replay = await consumeMobileAuthCode(code);
+  assert.equal(replay, null);
+});
+
+test('Uploaded image validation rejects zero bytes & tiny images and accepts valid >=480px JPEGs', async () => {
+  const zeroBytesB64 = Buffer.alloc(200).toString('base64');
+  const zeroCheck = await validateUploadedImageBase64(zeroBytesB64);
+  assert.equal(zeroCheck.ok, false);
+
+  const tinyBuf = await sharp({
+    create: { width: 120, height: 120, channels: 3, background: { r: 100, g: 120, b: 140 } },
+  })
+    .jpeg()
+    .toBuffer();
+  const tinyCheck = await validateUploadedImageBase64(tinyBuf.toString('base64'));
+  assert.equal(tinyCheck.ok, false);
+
+  const validBuf = await sharp({
+    create: { width: 640, height: 480, channels: 3, background: { r: 100, g: 120, b: 140 } },
+  })
+    .jpeg()
+    .toBuffer();
+  const validCheck = await validateUploadedImageBase64(validBuf.toString('base64'));
+  assert.equal(validCheck.ok, true);
+  assert.equal(validCheck.meta.width, 640);
+
+  const thumbB64 = await createThumbnailBase64(validBuf.toString('base64'), { width: 320 });
+  const thumbMeta = await sharp(Buffer.from(thumbB64, 'base64')).metadata();
+  assert.equal(thumbMeta.width, 320);
+});
+
+test('Geofence allows null location only when geofenceRequired is disabled', () => {
+  const allowedWhenDisabled = evaluateGeofence({
+    location: null,
+    classroom: null,
+    settings: { geofenceRequired: false, campusLatitude: null, campusLongitude: null },
+  });
+  assert.equal(allowedWhenDisabled.ok, true);
+  assert.equal(allowedWhenDisabled.verified, false);
+
+  const rejectedWhenEnabled = evaluateGeofence({
+    location: null,
+    classroom: null,
+    settings: { geofenceRequired: true, campusLatitude: null, campusLongitude: null },
+  });
+  assert.equal(rejectedWhenEnabled.ok, false);
+  assert.equal(rejectedWhenEnabled.code, 'LOCATION_REQUIRED');
 });

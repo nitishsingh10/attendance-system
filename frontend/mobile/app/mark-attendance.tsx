@@ -20,6 +20,7 @@ import {
   PinchZoomContainer,
 } from '@/components/CameraControlsOverlay';
 import { mobileFetch } from '@/services/api';
+import { resizeCapturedPhotoBase64 } from '@/services/imageResize';
 import {
   computeFramesHash,
   getDeviceHardwareBinding,
@@ -317,15 +318,17 @@ export default function MarkAttendanceScreen() {
       }
 
       // Sample burst frames in ML mode, or 1 sharp proof photo in manual photo review mode
+      // Resize to <= 1280px before hashing and signing to prevent ML OOM under load
       const frames: string[] = [];
       const frameCount = mlSettings.mlVerificationEnabled ? 3 : 1;
       for (let i = 0; i < frameCount; i += 1) {
         const photo = await cameraRef.current.takePictureAsync({
-          base64: true,
-          quality: 0.65,
+          base64: false,
+          quality: 0.72,
           shutterSound: false,
         });
-        if (photo?.base64) frames.push(photo.base64);
+        const resizedB64 = photo ? await resizeCapturedPhotoBase64(photo) : null;
+        if (resizedB64) frames.push(resizedB64);
         if (i < frameCount - 1) {
           await new Promise((r) => setTimeout(r, 450));
         }
@@ -605,15 +608,17 @@ export default function MarkAttendanceScreen() {
               name={
                 result.status === 'approved'
                   ? 'checkmark-circle'
-                  : result.status === 'flagged'
-                    ? 'alert-circle'
-                    : 'close-circle'
+                  : result.status === 'pending'
+                    ? 'time'
+                    : result.status === 'flagged'
+                      ? 'alert-circle'
+                      : 'close-circle'
               }
               size={48}
               color={
                 result.status === 'approved'
                   ? Colors.emeraldText
-                  : result.status === 'flagged'
+                  : result.status === 'pending' || result.status === 'flagged'
                     ? Colors.amberText
                     : Colors.redText
               }
@@ -624,9 +629,11 @@ export default function MarkAttendanceScreen() {
                 ? result.signals.faceConfidence === null
                   ? 'Live QR, device signature, and classroom photo proof recorded.'
                   : 'All cryptographic, biometric, and room checks passed.'
-                : result.status === 'flagged'
-                  ? 'Submitted for Faculty Review with verification signals attached.'
-                  : 'Verification checks did not pass.'}
+                : result.status === 'pending'
+                  ? 'Live QR, device signature, and classroom photo proof submitted for Faculty Review.'
+                  : result.status === 'flagged'
+                    ? 'Submitted for Faculty Review with verification signals attached.'
+                    : 'Verification checks did not pass.'}
             </Text>
           </View>
 

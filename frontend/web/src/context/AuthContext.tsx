@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { apiFetch, getStoredToken, setStoredToken, AuthUser } from '@/lib/api';
+import { apiFetch, AuthUser } from '@/lib/api';
 
 interface AuthContextValue {
   user: AuthUser | null;
@@ -14,13 +14,14 @@ interface AuthContextValue {
   }>;
   loginWithGoogleCode: (
     code: string,
+    state: string,
     redirectUri?: string,
     roleHint?: 'student' | 'teacher'
   ) => Promise<{
     user: AuthUser;
     requiresRegistration: boolean;
   }>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -31,13 +32,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
 
   const refreshUser = useCallback(async () => {
-    const token = getStoredToken();
-    if (!token) {
-      setUser(null);
-      setProfile(null);
-      setLoading(false);
-      return;
-    }
     try {
       const res = await apiFetch<{ user: AuthUser; profile: Record<string, unknown> | null }>(
         '/api/v1/auth/me'
@@ -45,7 +39,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(res.user);
       setProfile(res.profile);
     } catch {
-      setStoredToken(null);
       setUser(null);
       setProfile(null);
     } finally {
@@ -59,38 +52,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithGoogleIdToken = async (idToken: string) => {
     const res = await apiFetch<{
-      token: string;
       user: AuthUser;
       requiresRegistration: boolean;
     }>('/api/v1/auth/google/id-token', {
       method: 'POST',
       body: JSON.stringify({ idToken }),
     });
-    setStoredToken(res.token);
     await refreshUser();
     return { user: res.user, requiresRegistration: res.requiresRegistration };
   };
 
   const loginWithGoogleCode = async (
     code: string,
+    state: string,
     redirectUri?: string,
     roleHint?: 'student' | 'teacher'
   ) => {
     const res = await apiFetch<{
-      token: string;
       user: AuthUser;
       requiresRegistration: boolean;
     }>('/api/v1/auth/google/code', {
       method: 'POST',
-      body: JSON.stringify({ code, redirectUri, roleHint }),
+      body: JSON.stringify({ code, state, redirectUri, roleHint }),
     });
-    setStoredToken(res.token);
     await refreshUser();
     return { user: res.user, requiresRegistration: res.requiresRegistration };
   };
 
-  const logout = () => {
-    setStoredToken(null);
+  const logout = async () => {
+    try {
+      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network errors on logout and clear client state
+    }
     setUser(null);
     setProfile(null);
   };

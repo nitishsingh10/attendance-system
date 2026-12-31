@@ -1,6 +1,8 @@
 """FastAPI entry point for the isolated ML & Computer Vision Service."""
 
+import threading
 from fastapi import Depends, FastAPI
+from app.core.config import settings
 from app.core.security import verify_internal_request
 from app.models.schemas import (
     FaceEnrollRequest,
@@ -22,6 +24,8 @@ app = FastAPI(
     description="Isolated internal service for facial embeddings, liveness detection, and classroom environment matching.",
 )
 
+_SLOTS = threading.BoundedSemaphore(settings.max_concurrent_verifications)
+
 
 @app.get("/health")
 def health() -> dict:
@@ -38,14 +42,15 @@ def health() -> dict:
     dependencies=[Depends(verify_internal_request)],
 )
 def enroll_face(req: FaceEnrollRequest) -> FaceEnrollResponse:
-    images = [decode_base64_image(b64) for b64 in req.images_base64]
-    embedding, model_name, quality_score = face_service.enroll_from_frames(images)
-    return FaceEnrollResponse(
-        embedding=embedding,
-        embedding_dim=len(embedding),
-        model_name=model_name,
-        quality_score=quality_score,
-    )
+    with _SLOTS:
+        images = [decode_base64_image(b64) for b64 in req.images_base64]
+        embedding, model_name, quality_score = face_service.enroll_from_frames(images)
+        return FaceEnrollResponse(
+            embedding=embedding,
+            embedding_dim=len(embedding),
+            model_name=model_name,
+            quality_score=quality_score,
+        )
 
 
 @app.post(
@@ -81,12 +86,19 @@ def delete_classroom_ref(req: ClassroomDeleteRequest) -> dict:
     dependencies=[Depends(verify_internal_request)],
 )
 def verify_pipeline(req: PipelineVerifyRequest) -> PipelineVerifyResponse:
+    with _SLOTS:
+        return _verify_pipeline_sync(req)
+
+
+def _verify_pipeline_sync(req: PipelineVerifyRequest) -> PipelineVerifyResponse:
     frames = [decode_base64_image(b64) for b64 in req.frames_base64]
 
     # Detect faces across all frames using YuNet
+    detections = []
     bboxes = []
     for frame in frames:
         detected = face_service.detect_primary_face(frame)
+        detections.append(detected)
         bboxes.append(detected[1] if detected else None)
 
     detected_indices = [i for i, b in enumerate(bboxes) if b is not None]
@@ -117,12 +129,30 @@ def verify_pipeline(req: PipelineVerifyRequest) -> PipelineVerifyResponse:
             environment=env_result,
         )
 
-    # Verify facial identity on the frame with the largest detected face
+    # Verify facial identity across EVERY detected frame to prevent frame-swap attacks
+    frame_face_results = [
+        face_service.verify_face(
+            frames[idx],
+            req.reference_embedding,
+            detected=detections[idx],
+        )
+        for idx in detected_indices
+    ]
+
     primary_idx = max(detected_indices, key=lambda idx: bboxes[idx][2] * bboxes[idx][3])
     primary_frame = frames[primary_idx]
     primary_bbox = bboxes[primary_idx]
 
-    face_result = face_service.verify_face(primary_frame, req.reference_embedding)
+    min_confidence = min(float(r["confidence"]) for r in frame_face_results)
+    all_matched = all(bool(r["matched"]) for r in frame_face_results)
+    face_result = {
+        "face_detected": True,
+        "matched": all_matched,
+        "confidence": round(min_confidence, 4),
+        "model_name": frame_face_results[0]["model_name"],
+        "bbox": primary_bbox,
+    }
+
     liveness_result = liveness_service.analyze(
         frames, bboxes, challenge=req.liveness_challenge
     )
