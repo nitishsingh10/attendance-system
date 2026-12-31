@@ -223,10 +223,20 @@ export default function MarkAttendanceScreen() {
     if (scanLock || step !== 'scan_qr') return;
     const raw = scan.data?.trim() || '';
 
-    // Support Stable Static QR (`pwatt://session/<code_>`) and legacy rotating QR (`pwatt://q/...`)
+    // Support Live Rotating QR (`pwatt://q/...`) and Static Session QR (`pwatt://session/...`)
     const staticMatch = raw.match(/^pwatt:\/\/session\/([A-Za-z0-9_-]+)$/);
     const rotatingMatch = raw.match(/^pwatt:\/\/q\/([A-Za-z0-9_-]+)\.(\d+\.[0-9a-fA-F]{16})$/);
     if (!staticMatch && !rotatingMatch) return;
+
+    if (staticMatch && mlSettings.rotatingQrRequired !== false) {
+      setScanLock(true);
+      Alert.alert(
+        'Static QR Rejected',
+        'Live rotating QR security is active. Scan the live classroom screen directly.',
+        [{ text: 'OK', onPress: () => setScanLock(false) }]
+      );
+      return;
+    }
 
     const sessionPublicCode = staticMatch ? staticMatch[1] : rotatingMatch![1];
     const qrToken = rotatingMatch ? rotatingMatch[2] : null;

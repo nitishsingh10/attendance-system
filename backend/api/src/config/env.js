@@ -50,7 +50,7 @@ const envSchema = z.object({
   ML_INTERNAL_SECRET: z.string().min(16, 'ML_INTERNAL_SECRET must be at least 16 characters'),
 
   // Dynamic QR & Biometric Policy Settings
-  QR_KEY_ROTATION_SECONDS: z.coerce.number().int().min(3).max(60).default(10),
+  QR_KEY_ROTATION_SECONDS: z.coerce.number().int().min(1).max(60).default(10),
   CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(10).max(120).default(30),
   BIOMETRIC_RETENTION_DAYS: z.coerce.number().int().min(30).max(1825).default(365),
   EVIDENCE_RETENTION_HOURS: z.coerce.number().int().min(1).max(720).default(72),

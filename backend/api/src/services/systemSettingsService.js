@@ -11,6 +11,7 @@ export const DEFAULT_SYSTEM_SETTINGS = {
   id: 'global',
   mlVerificationEnabled: false,
   mlSelfTrainingEnabled: false,
+  rotatingQrRequired: true,
   geofenceRequired: true,
   ultrasonicRequired: true,
   campusLatitude: null,
@@ -68,6 +69,9 @@ export async function updateSystemSettings(patch, adminUserId) {
     .set({
       mlVerificationEnabled: nextVerification,
       mlSelfTrainingEnabled: nextSelfTraining,
+      ...(patch.rotatingQrRequired !== undefined
+        ? { rotatingQrRequired: Boolean(patch.rotatingQrRequired) }
+        : {}),
       ...(patch.geofenceRequired !== undefined
         ? { geofenceRequired: Boolean(patch.geofenceRequired) }
         : {}),

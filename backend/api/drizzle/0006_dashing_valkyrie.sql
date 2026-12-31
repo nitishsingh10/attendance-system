@@ -1,0 +1,1 @@
+ALTER TABLE "system_settings" ADD COLUMN "rotating_qr_required" boolean DEFAULT true NOT NULL;

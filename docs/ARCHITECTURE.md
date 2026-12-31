@@ -32,10 +32,10 @@
 
 ## 2. Anti-Share & Anti-Video-Call-Proxy Protocol
 
-1. **Immutable Stable-QR Image + Invisible Key Rotation (`redisService.js`)**:
+1. **Strict Rotating Version 5 QR (`redisService.js`, `LiveQrProjector.tsx`) — Default ON (Admin Toggle `rotatingQrRequired`)**:
    - Teacher starts a session (`POST /api/v1/sessions`).
-   - `LiveQrProjector.tsx` renders `pwatt://session/<sessionPublicCode>` **once**—the QR pixels never shift, animate, or flicker during the class.
-   - Underneath, Redis rotates cryptographic epoch keys (`getOrRotateSessionKey`) and issues single-use HMAC-signed challenges consumed via `GETDEL`.
+   - When `rotatingQrRequired = true` (default): every `1,000 ms`, SSE (`/api/v1/sessions/:code/qr-stream`) pushes `pwatt://q/<sessionPublicCode>.<slot>.<mac>` with `1,800 ms` server TTL (`QR_FRAME_MAX_AGE_MS`). `LiveQrProjector.tsx` renders **Version 5 (`37×37`, `maskPattern: 0`)** so ~91.5% of cubes stay stationary and only the ~8.5% flipped cubes gently cross-fade over `140 ms`.
+   - When `rotatingQrRequired = false`: renders a static `pwatt://session/<sessionPublicCode>` QR.
 2. **Near-Ultrasonic Acoustic Challenge (18.2–19.6 kHz, `ultrasonicService.js`)**:
    - Simultaneously while active, the teacher projector plays a rotating 8-tone FSK beacon (`[18200..19600]` Hz, `90 ms` dual-tone preamble + `6` HMAC data octal symbols + `2` CRC6 symbols, rotating every `3,000 ms`).
    - VoIP / video-call codecs (WhatsApp, Zoom, Google Meet) strip frequencies above ~8–16 kHz, preventing remote attendees from receiving the acoustic token.

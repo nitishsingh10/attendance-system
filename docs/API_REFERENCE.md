@@ -3,7 +3,7 @@
 Base URL: `https://api.attendance.nitishsingh.in/api/v1` (Local: `http://localhost:4000/api/v1`)
 
 ## Authentication (`/auth`)
-- `GET /auth/config` — Public OAuth configuration and runtime flags (`mlVerificationEnabled`, `mlSelfTrainingEnabled`, `geofenceRequired`, `ultrasonicRequired`, `campusConfigured`).
+- `GET /auth/config` — Public OAuth configuration and runtime flags (`mlVerificationEnabled`, `mlSelfTrainingEnabled`, `rotatingQrRequired`, `geofenceRequired`, `ultrasonicRequired`, `campusConfigured`).
 - `POST /auth/google/id-token` — Verify Google ID token (`@pwioi.com`, `@pw.live`, `connect@nitishsingh.in`).
 - `GET /auth/google/url?includeCalendar=true` — Build Google OAuth 2.0 URL.
 - `POST /auth/google/code` — Exchange OAuth code for web JWT + store encrypted Google Calendar tokens.
@@ -21,7 +21,7 @@ Base URL: `https://api.attendance.nitishsingh.in/api/v1` (Local: `http://localho
 - `GET /admin/classrooms`, `POST /admin/classrooms`, `PATCH /admin/classrooms/:id/geofence` — Manage classrooms and room-level GPS geofences.
 - `GET /admin/geocode?q=...` — Resolve campus/place search or Google Maps URL into coordinates for approximate zone setup.
 - `POST /admin/classrooms/:id/references`, `DELETE /admin/classrooms/:id/references/:refId` — Enroll/delete classroom environment reference descriptors in ML service.
-- `GET /admin/ml-settings`, `PATCH /admin/ml-settings` — Read/update `mlVerificationEnabled`, `mlSelfTrainingEnabled`, `geofenceRequired`, `ultrasonicRequired`, campus GPS coordinates/radius, calibrated thresholds, and RL feedback stats.
+- `GET /admin/ml-settings`, `PATCH /admin/ml-settings` — Read/update `mlVerificationEnabled`, `mlSelfTrainingEnabled`, `rotatingQrRequired`, `geofenceRequired`, `ultrasonicRequired`, campus GPS coordinates/radius, calibrated thresholds, and RL feedback stats.
 - `POST /admin/ml-settings/calibrate`, `POST /admin/ml-settings/reset-thresholds` — Trigger or reset RL threshold calibration.
 - `GET /admin/device-requests`, `POST /admin/device-requests/:id/review` — Approve/reject student device replacement requests.
 - `GET /admin/audit-logs` — Inspect audit trail.

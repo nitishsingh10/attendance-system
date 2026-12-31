@@ -214,6 +214,7 @@ router.get('/config', async (_req, res, next) => {
       allowOpenTestRoles: env.ALLOW_OPEN_TEST_ROLES,
       mlVerificationEnabled: settings.mlVerificationEnabled,
       mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+      rotatingQrRequired: settings.rotatingQrRequired,
       geofenceRequired: settings.geofenceRequired,
       ultrasonicRequired: settings.ultrasonicRequired,
       campusConfigured:
@@ -571,6 +572,7 @@ router.get('/me', authenticate, async (req, res, next) => {
       settings: {
         mlVerificationEnabled: settings.mlVerificationEnabled,
         mlSelfTrainingEnabled: settings.mlSelfTrainingEnabled,
+        rotatingQrRequired: settings.rotatingQrRequired,
         geofenceRequired: settings.geofenceRequired,
         ultrasonicRequired: settings.ultrasonicRequired,
         campusConfigured:

@@ -912,6 +912,7 @@ router.patch('/ml-settings', async (req, res, next) => {
       .object({
         mlVerificationEnabled: z.boolean().optional(),
         mlSelfTrainingEnabled: z.boolean().optional(),
+        rotatingQrRequired: z.boolean().optional(),
         geofenceRequired: z.boolean().optional(),
         ultrasonicRequired: z.boolean().optional(),
         campusLatitude: z.number().min(-90).max(90).nullable().optional(),
@@ -936,6 +937,7 @@ router.patch('/ml-settings', async (req, res, next) => {
       metadata: {
         mlVerificationEnabled: updated.mlVerificationEnabled,
         mlSelfTrainingEnabled: updated.mlSelfTrainingEnabled,
+        rotatingQrRequired: updated.rotatingQrRequired,
         geofenceRequired: updated.geofenceRequired,
         ultrasonicRequired: updated.ultrasonicRequired,
         campusRadiusMeters: updated.campusRadiusMeters,

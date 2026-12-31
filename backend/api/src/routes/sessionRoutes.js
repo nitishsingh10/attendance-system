@@ -145,10 +145,13 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
       })
       .returning();
 
-    // Prime the initial rotating cryptographic Redis key & 3s ultrasonic frame while keeping QR image static
+    // Prime the initial rotating cryptographic Redis key, 1s QR frame (if enabled), & 3s ultrasonic frame
+    const settings = await getSystemSettings();
     const keyInfo = await getOrRotateSessionKey(created.id, created.keyRotationSeconds);
     const fullSession = await loadAndRefreshSession(eq(attendanceSessions.id, created.id));
-    const staticQrPayload = `pwatt://session/${fullSession.sessionPublicCode}`;
+    const qrPayload = settings.rotatingQrRequired
+      ? generateRotatingQrFrame(fullSession.id, fullSession.sessionPublicCode).qrPayload
+      : `pwatt://session/${fullSession.sessionPublicCode}`;
     const ultrasonicFrame = generateUltrasonicFrame(fullSession.id);
 
     await logAudit({
@@ -167,7 +170,8 @@ router.post('/', authenticate, requireRole('teacher'), async (req, res, next) =>
 
     res.status(201).json({
       session: fullSession,
-      qrPayload: staticQrPayload,
+      qrPayload,
+      rotatingQrRequired: Boolean(settings.rotatingQrRequired),
       ultrasonic: {
         packetDigits: ultrasonicFrame.packetDigits,
         freqs: ultrasonicFrame.freqs,
@@ -197,6 +201,7 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
       return res.status(403).json({ error: 'Forbidden' });
     }
 
+    const settings = await getSystemSettings();
     const remainingSeconds = Math.max(
       0,
       Math.ceil((new Date(session.expiresAt).getTime() - Date.now()) / 1000)
@@ -205,8 +210,12 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
       session.status === 'active'
         ? await getOrRotateSessionKey(session.id, session.keyRotationSeconds)
         : null;
-    const staticQrPayload =
-      session.status === 'active' ? `pwatt://session/${session.sessionPublicCode}` : null;
+    const activeQrPayload =
+      session.status === 'active'
+        ? settings.rotatingQrRequired
+          ? generateRotatingQrFrame(session.id, session.sessionPublicCode).qrPayload
+          : `pwatt://session/${session.sessionPublicCode}`
+        : null;
     const ultrasonicFrame =
       session.status === 'active' ? generateUltrasonicFrame(session.id) : null;
 
@@ -231,7 +240,8 @@ router.get('/:code/qr-state', authenticate, requireRole('teacher'), async (req, 
         remainingSeconds,
         durationSeconds: session.durationSeconds,
       },
-      qrPayload: staticQrPayload,
+      qrPayload: activeQrPayload,
+      rotatingQrRequired: Boolean(settings.rotatingQrRequired),
       ultrasonic: ultrasonicFrame
         ? {
             packetDigits: ultrasonicFrame.packetDigits,
@@ -303,8 +313,13 @@ router.get('/:code/qr-stream', async (req, res) => {
         current.status === 'active'
           ? await getOrRotateSessionKey(current.id, current.keyRotationSeconds)
           : null;
-      const staticQrPayload =
-        current.status === 'active' ? `pwatt://session/${current.sessionPublicCode}` : null;
+      const settings = await getSystemSettings();
+      const activeQrPayload =
+        current.status === 'active'
+          ? settings.rotatingQrRequired
+            ? generateRotatingQrFrame(current.id, current.sessionPublicCode, nowMs).qrPayload
+            : `pwatt://session/${current.sessionPublicCode}`
+          : null;
       const ultrasonicFrame =
         current.status === 'active' ? generateUltrasonicFrame(current.id, nowMs) : null;
       const [stats] = await db
@@ -317,7 +332,8 @@ router.get('/:code/qr-stream', async (req, res) => {
         `data: ${JSON.stringify({
           status: current.status,
           remainingSeconds,
-          qrPayload: staticQrPayload,
+          qrPayload: activeQrPayload,
+          rotatingQrRequired: Boolean(settings.rotatingQrRequired),
           ultrasonic: ultrasonicFrame
             ? {
                 packetDigits: ultrasonicFrame.packetDigits,
@@ -455,9 +471,16 @@ router.post(
         return res.status(410).json({ error: 'This attendance session has already ended.' });
       }
 
-      // Verify rotating QR token if provided; static QR (`pwatt://session/<code_>`) relies on
-      // rotating Redis session keys + 18.2–19.6 kHz ultrasonic token + mandatory GPS geofence.
-      if (body.qrToken) {
+      const settings = await getSystemSettings();
+
+      // Enforce strict sub-2s rotating QR credential when enabled by Admin
+      if (settings.rotatingQrRequired || body.qrToken) {
+        if (!body.qrToken) {
+          return res.status(401).json({
+            error: 'Live rotating QR credential is required. Rescan the live classroom screen.',
+            code: 'QR_TOKEN_REQUIRED',
+          });
+        }
         const qrCheck = verifyRotatingQrToken(session.id, body.qrToken);
         if (!qrCheck.valid) {
           const status = qrCheck.reason === 'qr_token_expired' ? 410 : 401;
@@ -488,7 +511,6 @@ router.post(
         });
       }
 
-      const settings = await getSystemSettings();
       if (
         settings.mlVerificationEnabled &&
         !studentRow.faceEnrolled &&

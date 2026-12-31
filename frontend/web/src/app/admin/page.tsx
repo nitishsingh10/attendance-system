@@ -9,6 +9,7 @@ import {
   ClipboardList,
   LayoutDashboard,
   MapPin,
+  QrCode,
   RotateCcw,
   Sliders,
   Smartphone,
@@ -95,6 +96,7 @@ interface AuditLogRow {
 interface MlSettings {
   mlVerificationEnabled: boolean;
   mlSelfTrainingEnabled: boolean;
+  rotatingQrRequired: boolean;
   geofenceRequired: boolean;
   ultrasonicRequired: boolean;
   campusLatitude: number | null;
@@ -460,6 +462,7 @@ export default function AdminDashboardPage() {
     key:
       | 'mlVerificationEnabled'
       | 'mlSelfTrainingEnabled'
+      | 'rotatingQrRequired'
       | 'geofenceRequired'
       | 'ultrasonicRequired'
   ) => {
@@ -485,6 +488,12 @@ export default function AdminDashboardPage() {
           res.settings.mlSelfTrainingEnabled
             ? 'RL Self-Training enabled. Faculty review decisions will adapt templates & thresholds.'
             : 'RL Self-Training paused. Faculty decisions will not modify ML models.'
+        );
+      } else if (key === 'rotatingQrRequired') {
+        setNotice(
+          res.settings.rotatingQrRequired
+            ? 'Strict Rotating QR Security (1s rotation, 1.8s TTL) enabled.'
+            : 'Rotating QR disabled. Projector will display a static session QR.'
         );
       } else if (key === 'geofenceRequired') {
         setNotice(
@@ -1196,7 +1205,35 @@ export default function AdminDashboardPage() {
                 )}
             </div>
 
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="grid gap-4 lg:grid-cols-3">
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-100 bg-slate-50 p-4">
+                <div>
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <QrCode className="h-4 w-4 text-blue-700" />
+                    Strict Rotating QR (1s / 1.8s TTL)
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">
+                    Version 5 QR with subtle fade on changed cubes every 1s (1.8s server expiry) to
+                    block photo/WhatsApp forwards.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={mlBusy || !mlSettings}
+                  onClick={() => toggleMlSetting('rotatingQrRequired')}
+                  aria-label="Toggle Strict Rotating QR"
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors ${
+                    mlSettings?.rotatingQrRequired ? 'bg-emerald-600' : 'bg-slate-300'
+                  } disabled:opacity-50`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      mlSettings?.rotatingQrRequired ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
               <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-100 bg-slate-50 p-4">
                 <div>
                   <div className="flex items-center gap-1.5 text-sm font-bold text-slate-900">

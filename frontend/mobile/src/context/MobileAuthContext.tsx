@@ -35,6 +35,7 @@ export interface MobileActiveDevice {
 export interface MobileMlSettings {
   mlVerificationEnabled: boolean;
   mlSelfTrainingEnabled: boolean;
+  rotatingQrRequired: boolean;
   geofenceRequired: boolean;
   ultrasonicRequired: boolean;
   campusConfigured: boolean;
@@ -63,6 +64,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
   const [mlSettings, setMlSettings] = useState<MobileMlSettings>({
     mlVerificationEnabled: false,
     mlSelfTrainingEnabled: false,
+    rotatingQrRequired: true,
     geofenceRequired: true,
     ultrasonicRequired: true,
     campusConfigured: false,
@@ -100,6 +102,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
         res.settings || {
           mlVerificationEnabled: false,
           mlSelfTrainingEnabled: false,
+          rotatingQrRequired: true,
           geofenceRequired: true,
           ultrasonicRequired: true,
           campusConfigured: false,
@@ -170,6 +173,7 @@ export function MobileAuthProvider({ children }: { children: React.ReactNode }) 
     setMlSettings({
       mlVerificationEnabled: false,
       mlSelfTrainingEnabled: false,
+      rotatingQrRequired: true,
       geofenceRequired: true,
       ultrasonicRequired: true,
       campusConfigured: false,

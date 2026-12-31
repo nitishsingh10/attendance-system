@@ -112,8 +112,9 @@ export async function getOrRotateSessionKey(sessionId, rotationSeconds = env.QR_
   let secretKey = await redis.get(redisKey);
   if (!secretKey) {
     const candidate = crypto.randomBytes(32).toString('hex');
+    const ttlSec = Math.max(rotationSeconds + 25, env.CHALLENGE_TTL_SECONDS + rotationSeconds + 10);
     // NX ensures concurrent viewers in the same epoch get the exact same rotating key
-    await redis.set(redisKey, candidate, 'EX', rotationSeconds + 15, 'NX');
+    await redis.set(redisKey, candidate, 'EX', ttlSec, 'NX');
     secretKey = (await redis.get(redisKey)) || candidate;
   }
 
@@ -226,6 +227,26 @@ export async function consumeAndVerifyChallenge({
   const { serverSignature: storedSig, ...payloadWithoutSig } = record;
   if (storedSig !== serverSignature || !verifyChallengeSignature(payloadWithoutSig, serverSignature)) {
     return { valid: false, reason: 'invalid_server_challenge_signature' };
+  }
+
+  // Verify the Redis 10s rotating epoch key commitment
+  if (record.keyEpoch !== undefined && record.keyCommitment) {
+    const epochSecret = await redis.get(`qr:session:${record.sessionId}:epoch:${record.keyEpoch}`);
+    if (!epochSecret) {
+      return { valid: false, reason: 'session_key_epoch_expired' };
+    }
+    const expectedCommit = crypto
+      .createHmac('sha256', epochSecret)
+      .update(`${record.challengeId}:${record.studentId}:${record.deviceId}:${record.nonce}`)
+      .digest('hex');
+    const commitBuf = Buffer.from(String(record.keyCommitment), 'utf8');
+    const expCommitBuf = Buffer.from(expectedCommit, 'utf8');
+    if (
+      commitBuf.length !== expCommitBuf.length ||
+      !crypto.timingSafeEqual(commitBuf, expCommitBuf)
+    ) {
+      return { valid: false, reason: 'invalid_epoch_key_commitment' };
+    }
   }
 
   return { valid: true, challenge: record };

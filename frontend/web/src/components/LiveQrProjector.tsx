@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { Camera, CheckCircle2, Clock, Volume2, XCircle } from 'lucide-react';
+import { Camera, CheckCircle2, Clock, ShieldCheck, Volume2, XCircle } from 'lucide-react';
 import { API_BASE_URL, getStoredToken } from '@/lib/api';
 import { UltrasonicBeaconPlayer, UltrasonicPayload } from '@/lib/ultrasonicBeacon';
 
@@ -21,11 +21,24 @@ export interface ActiveSessionMeta {
 }
 
 /**
+ * Checks whether a module belongs to a fixed structural zone (3 finder patterns,
+ * separators, timing patterns, or Version 5 alignment pattern) so those cubes remain
+ * 100% crisp and stationary at all times.
+ */
+function isFixedStructuralZone(row: number, col: number, size: number): boolean {
+  const inTopFinder = row < 8 && (col < 8 || col >= size - 8);
+  const inBottomFinder = row >= size - 8 && col < 8;
+  const inTiming = row === 6 || col === 6;
+  const inV5Alignment = size === 37 && row >= 28 && row <= 32 && col >= 28 && col <= 32;
+  return inTopFinder || inBottomFinder || inTiming || inV5Alignment;
+}
+
+/**
  * Minimal Teacher Live QR Display:
- * - Encodes the immutable session pointer `pwatt://session/<sessionPublicCode>` ONCE so
- *   the projected QR matrix NEVER shifts, flickers, or changes pixels during the session.
- * - Cryptographic session keys (Redis) and the 18.2–19.6 kHz ultrasonic HMAC token rotate
- *   invisibly underneath so screenshots/video-call shares cannot pass verification.
+ * - When rotating QR (`pwatt://q/...`) is active: renders Version 5 (`37x37`, `maskPattern: 0`)
+ *   every 1,000 ms (1.8s server TTL) so ~91.5% of cubes stay completely frozen while only the
+ *   ~8.5% changed cubes smoothly opacity-fade over 140 ms.
+ * - When rotating QR is turned off by Admin: renders a completely static `pwatt://session/...` QR.
  */
 export function LiveQrProjector({
   session,
@@ -45,25 +58,106 @@ export function LiveQrProjector({
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevMatrixRef = useRef<{ size: number; data: Uint8Array } | null>(null);
+  const animFrameRef = useRef<number | null>(null);
   const beaconRef = useRef<UltrasonicBeaconPlayer | null>(null);
 
-  const staticPayload = qrPayload || `pwatt://session/${session.sessionPublicCode}`;
+  const [activePayload, setActivePayload] = useState<string>(
+    qrPayload || `pwatt://session/${session.sessionPublicCode}`
+  );
   const [remainingSeconds, setRemainingSeconds] = useState<number>(session.remainingSeconds);
   const [status, setStatus] = useState<string>(session.status);
   const [audioStatus, setAudioStatus] = useState<'running' | 'suspended' | 'unsupported'>('running');
 
   const isEnded = status !== 'active' || remainingSeconds <= 0;
+  const isRotating = activePayload.startsWith('pwatt://q/');
 
-  // Render immutable static QR once on mount while session is active
+  // Render Version 5 mask-0 opacity-fade QR when rotating, or crisp static QR when off
   useEffect(() => {
-    if (isEnded || !canvasRef.current) return;
-    QRCode.toCanvas(canvasRef.current, staticPayload, {
-      width: 320,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0F172A', light: '#FFFFFF' },
-    }).catch(() => null);
-  }, [staticPayload, isEnded]);
+    if (isEnded || !activePayload || !canvasRef.current) return;
+
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const options = (
+      isRotating
+        ? { version: 5, errorCorrectionLevel: 'M', maskPattern: 0 }
+        : { errorCorrectionLevel: 'M' }
+    ) as Parameters<typeof QRCode.create>[1];
+
+    const nextQr = QRCode.create(activePayload, options);
+    const size = nextQr.modules.size;
+    const nextData = new Uint8Array(size * size);
+    for (let r = 0; r < size; r += 1) {
+      for (let c = 0; c < size; c += 1) {
+        nextData[r * size + c] = nextQr.modules.get(r, c) ? 1 : 0;
+      }
+    }
+
+    const prev =
+      isRotating && prevMatrixRef.current && prevMatrixRef.current.size === size
+        ? prevMatrixRef.current.data
+        : null;
+
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    const cssSize = isRotating ? 360 : 320;
+    if (canvas.width !== cssSize * dpr || canvas.height !== cssSize * dpr) {
+      canvas.width = cssSize * dpr;
+      canvas.height = cssSize * dpr;
+    }
+
+    const marginModules = 2;
+    const totalModules = size + marginModules * 2;
+    const cell = (cssSize * dpr) / totalModules;
+    const offset = marginModules * cell;
+    const fadeDurationMs = 140;
+    const startTs = performance.now();
+
+    const drawFrame = (now: number) => {
+      const rawT = prev ? Math.min(1, (now - startTs) / fadeDurationMs) : 1;
+      const easeT = 1 - Math.pow(1 - rawT, 2);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (let r = 0; r < size; r += 1) {
+        for (let c = 0; c < size; c += 1) {
+          const idx = r * size + c;
+          const nextBit = nextData[idx];
+          const prevBit = prev ? prev[idx] : nextBit;
+          const locked = !isRotating || isFixedStructuralZone(r, c, size) || prevBit === nextBit;
+
+          let alpha = 0;
+          if (locked) {
+            alpha = nextBit ? 1 : 0;
+          } else if (nextBit === 1 && prevBit === 0) {
+            alpha = easeT;
+          } else if (nextBit === 0 && prevBit === 1) {
+            alpha = 1 - easeT;
+          }
+
+          if (alpha <= 0.02) continue;
+
+          ctx.fillStyle = alpha >= 0.99 ? '#0F172A' : `rgba(15, 23, 42, ${alpha.toFixed(3)})`;
+          ctx.fillRect(offset + c * cell, offset + r * cell, cell + 0.35, cell + 0.35);
+        }
+      }
+
+      if (rawT < 1) {
+        animFrameRef.current = requestAnimationFrame(drawFrame);
+      } else {
+        prevMatrixRef.current = { size, data: nextData };
+      }
+    };
+
+    if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    animFrameRef.current = requestAnimationFrame(drawFrame);
+
+    return () => {
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    };
+  }, [activePayload, isEnded, isRotating]);
 
   // Transmit silent continuous-phase 18.2–19.6 kHz near-ultrasonic beacon while session is active
   useEffect(() => {
@@ -146,6 +240,9 @@ export function LiveQrProjector({
               const data = JSON.parse(dataLine.slice(5).trim());
               setRemainingSeconds(data.remainingSeconds);
               setStatus(data.status);
+              if (data.qrPayload) {
+                setActivePayload(data.qrPayload);
+              }
               if (data.ultrasonic && beaconRef.current) {
                 beaconRef.current.setPayload(data.ultrasonic);
               }
@@ -194,7 +291,7 @@ export function LiveQrProjector({
           {session.subjectName}
         </h2>
 
-        {/* Immutable Static QR Canvas or Attendance Ended State */}
+        {/* Live QR Canvas or Attendance Ended State */}
         <div className="mt-6 flex justify-center">
           {isEnded ? (
             <div className="flex h-80 w-80 flex-col items-center justify-center rounded-2xl border-2 border-slate-200 bg-slate-50 px-6">
@@ -206,12 +303,19 @@ export function LiveQrProjector({
             </div>
           ) : (
             <div className="rounded-2xl border-2 border-slate-200 bg-white p-3">
-              <canvas ref={canvasRef} className="h-80 w-80 select-none" />
+              <canvas
+                ref={canvasRef}
+                className={
+                  isRotating
+                    ? 'h-[340px] w-[340px] select-none sm:h-[360px] sm:w-[360px]'
+                    : 'h-80 w-80 select-none'
+                }
+              />
             </div>
           )}
         </div>
 
-        {/* Countdown Timer & Compact Audio Beacon Indicator */}
+        {/* Countdown Timer & Compact Security Indicators */}
         <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <div
             className={`flex items-center gap-2 rounded-xl px-6 py-3 text-white ${
@@ -223,6 +327,12 @@ export function LiveQrProjector({
               {isEnded ? 'ATTENDANCE ENDED' : formattedTimer}
             </span>
           </div>
+          {!isEnded && isRotating && (
+            <span className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-700">
+              <ShieldCheck className="h-4 w-4" />
+              Live QR Shield
+            </span>
+          )}
           {!isEnded && audioStatus === 'suspended' && (
             <button
               type="button"

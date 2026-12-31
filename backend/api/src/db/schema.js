@@ -452,6 +452,7 @@ export const systemSettings = pgTable('system_settings', {
   id: text('id').primaryKey().default('global'),
   mlVerificationEnabled: boolean('ml_verification_enabled').notNull().default(false),
   mlSelfTrainingEnabled: boolean('ml_self_training_enabled').notNull().default(false),
+  rotatingQrRequired: boolean('rotating_qr_required').notNull().default(true),
   geofenceRequired: boolean('geofence_required').notNull().default(true),
   ultrasonicRequired: boolean('ultrasonic_required').notNull().default(true),
   campusLatitude: doublePrecision('campus_latitude'),

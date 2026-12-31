@@ -33,8 +33,14 @@ import {
 import {
   generateRotatingQrFrame,
   verifyRotatingQrToken,
+  issueAttendanceChallenge,
+  consumeAndVerifyChallenge,
   redis,
 } from '../src/services/redisService.js';
+
+test.after(async () => {
+  await redis.quit();
+});
 import { env } from '../src/config/env.js';
 
 test('AES-256-GCM encrypts and decrypts biometric vectors with tag integrity', () => {
@@ -182,8 +188,64 @@ test('Sub-2-second rotating QR credential validates live frames and rejects scre
   const tampered = verifyRotatingQrToken(sessionId, `${frame.slot}.0000000000000000`, t0 + 100);
   assert.equal(tampered.valid, false);
   assert.equal(tampered.reason, 'invalid_qr_token_mac');
+});
 
-  await redis.quit();
+test('Redis 10s rotating epoch key commitment and single-use GETDEL challenge prevent tampering & replay', async () => {
+  const sessionId = '22222222-3333-4444-5555-666666666666';
+  const studentId = '33333333-4444-5555-6666-777777777777';
+  const deviceId = '44444444-5555-6666-7777-888888888888';
+
+  const ch1 = await issueAttendanceChallenge({
+    sessionId,
+    studentId,
+    deviceId,
+    rotationSeconds: 10,
+    gpsVerified: true,
+    ultrasonicVerified: true,
+  });
+
+  // Wrong student rejected without consuming? Wait: GETDEL consumes on attempt; re-issue for tampering test
+  const badSig = await consumeAndVerifyChallenge({
+    challengeId: ch1.challengeId,
+    sessionId,
+    studentId,
+    deviceId,
+    nonce: ch1.nonce,
+    serverSignature: '0'.repeat(64),
+  });
+  assert.equal(badSig.valid, false);
+
+  const ch2 = await issueAttendanceChallenge({
+    sessionId,
+    studentId,
+    deviceId,
+    rotationSeconds: 10,
+    gpsVerified: true,
+    ultrasonicVerified: true,
+  });
+
+  const validRes = await consumeAndVerifyChallenge({
+    challengeId: ch2.challengeId,
+    sessionId,
+    studentId,
+    deviceId,
+    nonce: ch2.nonce,
+    serverSignature: ch2.serverSignature,
+  });
+  assert.equal(validRes.valid, true);
+  assert.equal(validRes.challenge.ultrasonicVerified, true);
+
+  // Replay attempt fails via atomic GETDEL
+  const replayRes = await consumeAndVerifyChallenge({
+    challengeId: ch2.challengeId,
+    sessionId,
+    studentId,
+    deviceId,
+    nonce: ch2.nonce,
+    serverSignature: ch2.serverSignature,
+  });
+  assert.equal(replayRes.valid, false);
+  assert.equal(replayRes.reason, 'challenge_expired_or_replayed');
 });
 
 test('RL reward shaping, vector math, and dynamic calibrated policy thresholds work accurately', () => {
