@@ -8,7 +8,7 @@
  * - Manual / alternative attendance approval per Section 10
  */
 import express from 'express';
-import { eq, and, desc, asc, inArray, lte } from 'drizzle-orm';
+import { eq, and, or, gte, isNull, desc, asc, inArray, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -17,6 +17,8 @@ import {
   subjects,
   classrooms,
   calendarEvents,
+  scheduledClasses,
+  announcements,
   attendanceSessions,
   attendanceRecords,
   attendanceEvidence,
@@ -293,6 +295,87 @@ router.patch('/calendar/events/:id/link', async (req, res, next) => {
       .returning();
 
     res.json({ event: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/teacher/schedules
+ * Returns Admin-scheduled and rescheduled class slots assigned to this teacher.
+ */
+router.get('/schedules', async (req, res, next) => {
+  try {
+    const since = new Date(Date.now() - 24 * 3600 * 1000);
+    const rows = await db
+      .select({
+        id: scheduledClasses.id,
+        batchSubjectId: scheduledClasses.batchSubjectId,
+        batchId: batches.id,
+        batchCode: batches.code,
+        batchName: batches.name,
+        subjectCode: subjects.code,
+        subjectName: subjects.name,
+        classroomId: classrooms.id,
+        classroomCode: classrooms.code,
+        classroomName: classrooms.name,
+        title: scheduledClasses.title,
+        notes: scheduledClasses.notes,
+        startTime: scheduledClasses.startTime,
+        endTime: scheduledClasses.endTime,
+        status: scheduledClasses.status,
+      })
+      .from(scheduledClasses)
+      .innerJoin(batchSubjects, eq(scheduledClasses.batchSubjectId, batchSubjects.id))
+      .innerJoin(batches, eq(batchSubjects.batchId, batches.id))
+      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+      .leftJoin(classrooms, eq(scheduledClasses.classroomId, classrooms.id))
+      .where(
+        and(
+          eq(batchSubjects.teacherId, req.user.id),
+          gte(scheduledClasses.endTime, since)
+        )
+      )
+      .orderBy(asc(scheduledClasses.startTime));
+
+    res.json({ schedules: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * GET /api/v1/teacher/announcements
+ * Active campus & faculty announcements published by Admin.
+ */
+router.get('/announcements', async (_req, res, next) => {
+  try {
+    const now = new Date();
+    const rows = await db
+      .select({
+        id: announcements.id,
+        title: announcements.title,
+        message: announcements.message,
+        priority: announcements.priority,
+        targetAudience: announcements.targetAudience,
+        targetBatchId: announcements.targetBatchId,
+        targetBatchCode: batches.code,
+        isPinned: announcements.isPinned,
+        expiresAt: announcements.expiresAt,
+        createdAt: announcements.createdAt,
+      })
+      .from(announcements)
+      .leftJoin(batches, eq(announcements.targetBatchId, batches.id))
+      .where(
+        and(
+          eq(announcements.isActive, true),
+          inArray(announcements.targetAudience, ['all', 'teachers']),
+          or(isNull(announcements.expiresAt), gte(announcements.expiresAt, now))
+        )
+      )
+      .orderBy(desc(announcements.isPinned), desc(announcements.createdAt));
+
+    res.json({ announcements: rows });
   } catch (err) {
     next(err);
   }

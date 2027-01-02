@@ -4,7 +4,7 @@
  * - Mobile-Only Write APIs: Device key registration, facial enrollment, and cryptographic + biometric attendance submission
  */
 import express from 'express';
-import { eq, and, or, desc, asc, inArray, gte, lte, notInArray } from 'drizzle-orm';
+import { eq, and, or, desc, asc, inArray, gte, lte, notInArray, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -21,6 +21,8 @@ import {
   attendanceEvidence,
   calendarEvents,
   studentCalendarEvents,
+  scheduledClasses,
+  announcements,
   classrooms,
 } from '../db/schema.js';
 import { fetchGoogleCalendarEvents } from '../services/googleAuthService.js';
@@ -479,12 +481,64 @@ async function buildUnifiedStudentSchedule(studentUserId, batchId) {
     )
   );
 
+  const adminScheduledEvents =
+    allocations.length > 0
+      ? await db
+          .select({
+            id: scheduledClasses.id,
+            title: scheduledClasses.title,
+            notes: scheduledClasses.notes,
+            startTime: scheduledClasses.startTime,
+            endTime: scheduledClasses.endTime,
+            status: scheduledClasses.status,
+            subjectCode: subjects.code,
+            subjectName: subjects.name,
+            teacherName: users.fullName,
+            classroomCode: classrooms.code,
+            classroomName: classrooms.name,
+          })
+          .from(scheduledClasses)
+          .innerJoin(batchSubjects, eq(scheduledClasses.batchSubjectId, batchSubjects.id))
+          .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+          .leftJoin(users, eq(batchSubjects.teacherId, users.id))
+          .leftJoin(classrooms, eq(scheduledClasses.classroomId, classrooms.id))
+          .where(
+            and(
+              inArray(
+                scheduledClasses.batchSubjectId,
+                allocations.map((a) => a.id)
+              ),
+              gte(scheduledClasses.endTime, since)
+            )
+          )
+          .orderBy(asc(scheduledClasses.startTime))
+      : [];
+
   const merged = [
+    ...adminScheduledEvents.map((sc) => ({
+      id: sc.id,
+      summary: sc.title || `${sc.subjectCode} — ${sc.subjectName}`,
+      description: sc.notes,
+      location: sc.classroomName
+        ? `${sc.classroomCode} (${sc.classroomName})`
+        : sc.classroomCode || null,
+      startTime: sc.startTime,
+      endTime: sc.endTime,
+      isAllDay: false,
+      htmlLink: null,
+      source: 'admin_schedule',
+      scheduleStatus: sc.status,
+      subjectCode: sc.subjectCode,
+      subjectName: sc.subjectName,
+      teacherName: sc.teacherName,
+      classroomCode: sc.classroomCode,
+    })),
     ...facultyEvents.map((ev) => ({
       ...ev,
       isAllDay: false,
       htmlLink: null,
       source: 'faculty_class',
+      scheduleStatus: 'scheduled',
     })),
     ...personalEvents
       .filter(
@@ -500,11 +554,60 @@ async function buildUnifiedStudentSchedule(studentUserId, batchId) {
         teacherName: null,
         classroomCode: null,
         source: 'student_calendar',
+        scheduleStatus: 'scheduled',
       })),
   ].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
 
   return merged;
 }
+
+/**
+ * GET /api/v1/student/announcements
+ * Returns active campus and batch-specific announcements for the student.
+ */
+router.get('/announcements', async (req, res, next) => {
+  try {
+    const studentRow = await db.query.students.findFirst({
+      where: eq(students.userId, req.user.id),
+    });
+    if (!studentRow) {
+      return res.json({ announcements: [] });
+    }
+
+    const now = new Date();
+    const rows = await db
+      .select({
+        id: announcements.id,
+        title: announcements.title,
+        message: announcements.message,
+        priority: announcements.priority,
+        targetAudience: announcements.targetAudience,
+        targetBatchId: announcements.targetBatchId,
+        targetBatchCode: batches.code,
+        isPinned: announcements.isPinned,
+        expiresAt: announcements.expiresAt,
+        createdAt: announcements.createdAt,
+      })
+      .from(announcements)
+      .leftJoin(batches, eq(announcements.targetBatchId, batches.id))
+      .where(
+        and(
+          eq(announcements.isActive, true),
+          inArray(announcements.targetAudience, ['all', 'students']),
+          or(
+            isNull(announcements.targetBatchId),
+            eq(announcements.targetBatchId, studentRow.batchId)
+          ),
+          or(isNull(announcements.expiresAt), gte(announcements.expiresAt, now))
+        )
+      )
+      .orderBy(desc(announcements.isPinned), desc(announcements.createdAt));
+
+    res.json({ announcements: rows });
+  } catch (err) {
+    next(err);
+  }
+});
 
 /**
  * GET /api/v1/student/schedule

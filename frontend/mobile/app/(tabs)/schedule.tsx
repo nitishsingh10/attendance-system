@@ -27,7 +27,8 @@ interface ScheduleEvent {
   startTime: string;
   endTime: string;
   isAllDay?: boolean;
-  source?: 'faculty_class' | 'student_calendar';
+  source?: 'admin_schedule' | 'faculty_class' | 'student_calendar';
+  scheduleStatus?: 'scheduled' | 'rescheduled' | 'cancelled';
   subjectCode: string | null;
   subjectName: string | null;
   teacherName: string | null;
@@ -195,19 +196,39 @@ export default function MobileScheduleScreen() {
           events.map((ev) => {
             const start = new Date(ev.startTime);
             const end = new Date(ev.endTime);
-            const isClass = ev.source === 'faculty_class';
+            const isClass =
+              ev.source === 'faculty_class' || ev.source === 'admin_schedule';
+            const isCancelled = ev.scheduleStatus === 'cancelled';
+            const isRescheduled = ev.scheduleStatus === 'rescheduled';
             return (
-              <View key={ev.id} style={styles.card}>
+              <View
+                key={ev.id}
+                style={[styles.card, isCancelled && styles.cancelledCard]}
+              >
                 <View style={styles.topRow}>
-                  <View style={[styles.codePill, isClass ? styles.classPill : styles.calPill]}>
-                    <Text style={[styles.code, !isClass && styles.calCode]}>
-                      {isClass ? ev.subjectCode || 'CLASS' : 'CALENDAR'}
-                    </Text>
+                  <View style={styles.pillGroup}>
+                    <View style={[styles.codePill, isClass ? styles.classPill : styles.calPill]}>
+                      <Text style={[styles.code, !isClass && styles.calCode]}>
+                        {isClass ? ev.subjectCode || 'CLASS' : 'CALENDAR'}
+                      </Text>
+                    </View>
+                    {isRescheduled && (
+                      <View style={[styles.codePill, styles.rescheduledPill]}>
+                        <Text style={styles.rescheduledCode}>RESCHEDULED</Text>
+                      </View>
+                    )}
+                    {isCancelled && (
+                      <View style={[styles.codePill, styles.cancelledPill]}>
+                        <Text style={styles.cancelledCode}>CANCELLED</Text>
+                      </View>
+                    )}
                   </View>
                   <Text style={styles.dateText}>{start.toLocaleDateString()}</Text>
                 </View>
 
-                <Text style={styles.summary}>{ev.summary}</Text>
+                <Text style={[styles.summary, isCancelled && styles.cancelledTitle]}>
+                  {ev.summary}
+                </Text>
 
                 <View style={styles.metaRow}>
                   <Ionicons name="time-outline" size={14} color={Colors.textSecondary} />
@@ -289,6 +310,7 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   topRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  pillGroup: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   codePill: {
     paddingHorizontal: 8,
     paddingVertical: 4,
@@ -296,8 +318,14 @@ const styles = StyleSheet.create({
   },
   classPill: { backgroundColor: Colors.slateBadge },
   calPill: { backgroundColor: '#EEF2FF' },
+  rescheduledPill: { backgroundColor: Colors.amberBg },
+  cancelledPill: { backgroundColor: Colors.redBg },
   code: { fontSize: 11, fontWeight: '700', color: Colors.primaryBlue },
   calCode: { color: '#4338CA' },
+  rescheduledCode: { fontSize: 10, fontWeight: '700', color: Colors.amberText },
+  cancelledCode: { fontSize: 10, fontWeight: '700', color: Colors.redText },
+  cancelledCard: { borderColor: '#FECACA', backgroundColor: '#FEF2F2' },
+  cancelledTitle: { textDecorationLine: 'line-through', opacity: 0.7 },
   dateText: { fontSize: 12, fontWeight: '600', color: Colors.textSecondary },
   summary: { fontSize: 15, fontWeight: '700', color: Colors.textPrimary, marginTop: 8 },
   metaRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 6 },

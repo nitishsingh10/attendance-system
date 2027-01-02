@@ -9,7 +9,7 @@
  * - Audit logs & platform metrics
  */
 import express from 'express';
-import { eq, desc, asc, sql } from 'drizzle-orm';
+import { eq, and, gte, desc, asc, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
@@ -28,6 +28,8 @@ import {
   attendanceRecords,
   biometricTemplates,
   mlFeedbackEvents,
+  scheduledClasses,
+  announcements,
 } from '../db/schema.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { logAudit } from '../services/auditService.js';
@@ -80,6 +82,19 @@ router.get('/overview', async (_req, res, next) => {
       .select({ count: sql`count(*)::int` })
       .from(attendanceRecords)
       .where(eq(attendanceRecords.status, 'flagged'));
+    const [scheduledCount] = await db
+      .select({ count: sql`count(*)::int` })
+      .from(scheduledClasses)
+      .where(
+        and(
+          gte(scheduledClasses.endTime, new Date()),
+          sql`${scheduledClasses.status} <> 'cancelled'`
+        )
+      );
+    const [announcementCount] = await db
+      .select({ count: sql`count(*)::int` })
+      .from(announcements)
+      .where(eq(announcements.isActive, true));
 
     res.json({
       counts: {
@@ -91,6 +106,8 @@ router.get('/overview', async (_req, res, next) => {
         pendingDeviceResets: pendingResets.count,
         activeSessions: activeSessions.count,
         flaggedAttendance: flaggedRecords.count,
+        scheduledClasses: scheduledCount.count,
+        activeAnnouncements: announcementCount.count,
       },
     });
   } catch (err) {
@@ -1114,6 +1131,566 @@ router.post('/ml-settings/reset-thresholds', async (req, res, next) => {
     });
 
     res.json({ settings: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Student Directory & Policy Controls ---
+
+router.get('/students', async (_req, res, next) => {
+  try {
+    const rows = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        isActive: users.isActive,
+        registrationCompleted: users.registrationCompleted,
+        rollNumber: students.rollNumber,
+        batchId: students.batchId,
+        batchCode: batches.code,
+        batchName: batches.name,
+        faceEnrolled: students.faceEnrolled,
+        alternativeVerificationMode: students.alternativeVerificationMode,
+        calendarConnected: students.calendarConnected,
+        createdAt: users.createdAt,
+        activeDeviceCount: sql`(
+          SELECT count(*)::int FROM devices d
+          WHERE d.user_id = ${users.id} AND d.status = 'active'
+        )`,
+      })
+      .from(students)
+      .innerJoin(users, eq(students.userId, users.id))
+      .leftJoin(batches, eq(students.batchId, batches.id))
+      .orderBy(asc(batches.code), asc(students.rollNumber));
+
+    res.json({ students: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/students/:id', async (req, res, next) => {
+  try {
+    const studentUserId = z.string().uuid().parse(req.params.id);
+    const body = z
+      .object({
+        isActive: z.boolean().optional(),
+        alternativeVerificationMode: z.boolean().optional(),
+        batchId: z.string().uuid().optional(),
+      })
+      .parse(req.body);
+
+    const existingStudent = await db.query.students.findFirst({
+      where: eq(students.userId, studentUserId),
+    });
+    if (!existingStudent) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    if (body.batchId) {
+      const targetBatch = await db.query.batches.findFirst({
+        where: eq(batches.id, body.batchId),
+      });
+      if (!targetBatch) {
+        return res.status(404).json({ error: 'Target batch not found' });
+      }
+    }
+
+    const now = new Date();
+    if (body.isActive !== undefined) {
+      await db
+        .update(users)
+        .set({ isActive: body.isActive, updatedAt: now })
+        .where(eq(users.id, studentUserId));
+    }
+    if (body.alternativeVerificationMode !== undefined || body.batchId !== undefined) {
+      await db
+        .update(students)
+        .set({
+          ...(body.alternativeVerificationMode !== undefined
+            ? { alternativeVerificationMode: body.alternativeVerificationMode }
+            : {}),
+          ...(body.batchId !== undefined ? { batchId: body.batchId } : {}),
+          updatedAt: now,
+        })
+        .where(eq(students.userId, studentUserId));
+    }
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_UPDATED_STUDENT',
+      entityType: 'student',
+      entityId: studentUserId,
+      metadata: body,
+      req,
+    });
+
+    res.json({ updated: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Class Scheduling & Time Changes ---
+
+router.get('/schedules', async (req, res, next) => {
+  try {
+    const includePast = req.query.includePast === 'true';
+    const batchIdFilter = typeof req.query.batchId === 'string' && req.query.batchId ? req.query.batchId : null;
+    const statusFilter = typeof req.query.status === 'string' && req.query.status ? req.query.status : null;
+
+    const conditions = [];
+    if (!includePast) {
+      conditions.push(gte(scheduledClasses.endTime, new Date(Date.now() - 24 * 3600 * 1000)));
+    }
+    if (batchIdFilter) {
+      conditions.push(eq(batchSubjects.batchId, z.string().uuid().parse(batchIdFilter)));
+    }
+    if (statusFilter) {
+      conditions.push(eq(scheduledClasses.status, statusFilter));
+    }
+
+    const rows = await db
+      .select({
+        id: scheduledClasses.id,
+        batchSubjectId: scheduledClasses.batchSubjectId,
+        batchId: batches.id,
+        batchCode: batches.code,
+        batchName: batches.name,
+        subjectId: subjects.id,
+        subjectCode: subjects.code,
+        subjectName: subjects.name,
+        teacherId: users.id,
+        teacherName: users.fullName,
+        teacherEmail: users.email,
+        classroomId: classrooms.id,
+        classroomCode: classrooms.code,
+        classroomName: classrooms.name,
+        title: scheduledClasses.title,
+        notes: scheduledClasses.notes,
+        startTime: scheduledClasses.startTime,
+        endTime: scheduledClasses.endTime,
+        status: scheduledClasses.status,
+        createdAt: scheduledClasses.createdAt,
+        updatedAt: scheduledClasses.updatedAt,
+      })
+      .from(scheduledClasses)
+      .innerJoin(batchSubjects, eq(scheduledClasses.batchSubjectId, batchSubjects.id))
+      .innerJoin(batches, eq(batchSubjects.batchId, batches.id))
+      .innerJoin(subjects, eq(batchSubjects.subjectId, subjects.id))
+      .leftJoin(users, eq(batchSubjects.teacherId, users.id))
+      .leftJoin(classrooms, eq(scheduledClasses.classroomId, classrooms.id))
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(asc(scheduledClasses.startTime));
+
+    res.json({ schedules: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/schedules', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        batchSubjectId: z.string().uuid(),
+        classroomId: z.string().uuid().nullable().optional(),
+        title: z.string().max(140).nullable().optional(),
+        notes: z.string().max(500).nullable().optional(),
+        startTime: z.string().datetime({ offset: true }).or(z.string().min(10)),
+        endTime: z.string().datetime({ offset: true }).or(z.string().min(10)),
+        repeatWeeks: z.number().int().min(1).max(16).optional(),
+      })
+      .parse(req.body);
+
+    const start = new Date(body.startTime);
+    const end = new Date(body.endTime);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      return res.status(400).json({ error: 'Invalid startTime or endTime.' });
+    }
+    if (end.getTime() <= start.getTime()) {
+      return res.status(400).json({ error: 'Class end time must be after start time.' });
+    }
+    if (end.getTime() - start.getTime() > 8 * 3600 * 1000) {
+      return res.status(400).json({ error: 'Single class slot cannot exceed 8 hours.' });
+    }
+
+    const allocation = await db.query.batchSubjects.findFirst({
+      where: eq(batchSubjects.id, body.batchSubjectId),
+    });
+    if (!allocation) {
+      return res.status(404).json({ error: 'Batch-Subject assignment not found.' });
+    }
+
+    if (body.classroomId) {
+      const room = await db.query.classrooms.findFirst({
+        where: eq(classrooms.id, body.classroomId),
+      });
+      if (!room) {
+        return res.status(404).json({ error: 'Classroom not found.' });
+      }
+    }
+
+    const weeks = body.repeatWeeks ?? 1;
+    const weekMs = 7 * 24 * 3600 * 1000;
+    const rowsToInsert = Array.from({ length: weeks }, (_, idx) => ({
+      batchSubjectId: body.batchSubjectId,
+      classroomId: body.classroomId || null,
+      title: body.title?.trim() || null,
+      notes: body.notes?.trim() || null,
+      startTime: new Date(start.getTime() + idx * weekMs),
+      endTime: new Date(end.getTime() + idx * weekMs),
+      status: 'scheduled',
+      createdBy: req.user.id,
+    }));
+
+    const created = await db.insert(scheduledClasses).values(rowsToInsert).returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_SCHEDULED_CLASS',
+      entityType: 'scheduled_class',
+      entityId: created[0]?.id || null,
+      metadata: {
+        batchSubjectId: body.batchSubjectId,
+        classroomId: body.classroomId || null,
+        count: created.length,
+        startTime: start.toISOString(),
+        endTime: end.toISOString(),
+      },
+      req,
+    });
+
+    res.status(201).json({ schedules: created, count: created.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/schedules/:id', async (req, res, next) => {
+  try {
+    const scheduleId = z.string().uuid().parse(req.params.id);
+    const body = z
+      .object({
+        batchSubjectId: z.string().uuid().optional(),
+        classroomId: z.string().uuid().nullable().optional(),
+        title: z.string().max(140).nullable().optional(),
+        notes: z.string().max(500).nullable().optional(),
+        startTime: z.string().min(10).optional(),
+        endTime: z.string().min(10).optional(),
+        status: z.enum(['scheduled', 'rescheduled', 'cancelled']).optional(),
+      })
+      .parse(req.body);
+
+    const existing = await db.query.scheduledClasses.findFirst({
+      where: eq(scheduledClasses.id, scheduleId),
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Scheduled class not found.' });
+    }
+
+    const nextStart = body.startTime ? new Date(body.startTime) : new Date(existing.startTime);
+    const nextEnd = body.endTime ? new Date(body.endTime) : new Date(existing.endTime);
+    if (Number.isNaN(nextStart.getTime()) || Number.isNaN(nextEnd.getTime())) {
+      return res.status(400).json({ error: 'Invalid startTime or endTime.' });
+    }
+    if (nextEnd.getTime() <= nextStart.getTime()) {
+      return res.status(400).json({ error: 'Class end time must be after start time.' });
+    }
+    if (nextEnd.getTime() - nextStart.getTime() > 8 * 3600 * 1000) {
+      return res.status(400).json({ error: 'Single class slot cannot exceed 8 hours.' });
+    }
+
+    if (body.batchSubjectId) {
+      const allocation = await db.query.batchSubjects.findFirst({
+        where: eq(batchSubjects.id, body.batchSubjectId),
+      });
+      if (!allocation) {
+        return res.status(404).json({ error: 'Batch-Subject assignment not found.' });
+      }
+    }
+
+    if (body.classroomId) {
+      const room = await db.query.classrooms.findFirst({
+        where: eq(classrooms.id, body.classroomId),
+      });
+      if (!room) {
+        return res.status(404).json({ error: 'Classroom not found.' });
+      }
+    }
+
+    const timeChanged =
+      nextStart.getTime() !== new Date(existing.startTime).getTime() ||
+      nextEnd.getTime() !== new Date(existing.endTime).getTime();
+
+    const nextStatus =
+      body.status ?? (timeChanged && existing.status !== 'cancelled' ? 'rescheduled' : existing.status);
+
+    const [updated] = await db
+      .update(scheduledClasses)
+      .set({
+        ...(body.batchSubjectId !== undefined ? { batchSubjectId: body.batchSubjectId } : {}),
+        ...(body.classroomId !== undefined ? { classroomId: body.classroomId } : {}),
+        ...(body.title !== undefined ? { title: body.title?.trim() || null } : {}),
+        ...(body.notes !== undefined ? { notes: body.notes?.trim() || null } : {}),
+        startTime: nextStart,
+        endTime: nextEnd,
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(scheduledClasses.id, scheduleId))
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_UPDATED_CLASS_SCHEDULE',
+      entityType: 'scheduled_class',
+      entityId: scheduleId,
+      metadata: {
+        previousStart: existing.startTime,
+        nextStart: nextStart.toISOString(),
+        previousEnd: existing.endTime,
+        nextEnd: nextEnd.toISOString(),
+        status: nextStatus,
+      },
+      req,
+    });
+
+    res.json({ schedule: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/schedules/:id', async (req, res, next) => {
+  try {
+    const scheduleId = z.string().uuid().parse(req.params.id);
+    const [deleted] = await db
+      .delete(scheduledClasses)
+      .where(eq(scheduledClasses.id, scheduleId))
+      .returning({ id: scheduledClasses.id, batchSubjectId: scheduledClasses.batchSubjectId });
+
+    if (!deleted) {
+      return res.status(404).json({ error: 'Scheduled class not found.' });
+    }
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_DELETED_CLASS_SCHEDULE',
+      entityType: 'scheduled_class',
+      entityId: scheduleId,
+      req,
+    });
+
+    res.json({ deleted: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// --- Campus Announcements ---
+
+router.get('/announcements', async (_req, res, next) => {
+  try {
+    const rows = await db
+      .select({
+        id: announcements.id,
+        title: announcements.title,
+        message: announcements.message,
+        priority: announcements.priority,
+        targetAudience: announcements.targetAudience,
+        targetBatchId: announcements.targetBatchId,
+        targetBatchCode: batches.code,
+        targetBatchName: batches.name,
+        isPinned: announcements.isPinned,
+        isActive: announcements.isActive,
+        expiresAt: announcements.expiresAt,
+        createdAt: announcements.createdAt,
+        updatedAt: announcements.updatedAt,
+        createdByName: users.fullName,
+      })
+      .from(announcements)
+      .leftJoin(batches, eq(announcements.targetBatchId, batches.id))
+      .leftJoin(users, eq(announcements.createdBy, users.id))
+      .orderBy(desc(announcements.isPinned), desc(announcements.createdAt));
+
+    res.json({ announcements: rows });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/announcements', async (req, res, next) => {
+  try {
+    const body = z
+      .object({
+        title: z.string().min(2).max(160),
+        message: z.string().min(2).max(2000),
+        priority: z.enum(['normal', 'important', 'urgent']).optional(),
+        targetAudience: z.enum(['all', 'students', 'teachers']).optional(),
+        targetBatchId: z.string().uuid().nullable().optional(),
+        isPinned: z.boolean().optional(),
+        expiresAt: z.string().nullable().optional(),
+      })
+      .parse(req.body);
+
+    const targetBatchId =
+      body.targetAudience === 'teachers' ? null : body.targetBatchId || null;
+
+    if (targetBatchId) {
+      const batch = await db.query.batches.findFirst({ where: eq(batches.id, targetBatchId) });
+      if (!batch) {
+        return res.status(404).json({ error: 'Target batch not found.' });
+      }
+    }
+
+    let parsedExpiry = null;
+    if (body.expiresAt) {
+      parsedExpiry = new Date(body.expiresAt);
+      if (Number.isNaN(parsedExpiry.getTime())) {
+        return res.status(400).json({ error: 'Invalid expiry date.' });
+      }
+    }
+
+    const [created] = await db
+      .insert(announcements)
+      .values({
+        title: body.title.trim(),
+        message: body.message.trim(),
+        priority: body.priority || 'normal',
+        targetAudience: body.targetAudience || 'all',
+        targetBatchId,
+        isPinned: Boolean(body.isPinned),
+        isActive: true,
+        expiresAt: parsedExpiry,
+        createdBy: req.user.id,
+      })
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_CREATED_ANNOUNCEMENT',
+      entityType: 'announcement',
+      entityId: created.id,
+      metadata: {
+        title: created.title,
+        priority: created.priority,
+        targetAudience: created.targetAudience,
+        targetBatchId: created.targetBatchId,
+      },
+      req,
+    });
+
+    res.status(201).json({ announcement: created });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/announcements/:id', async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const body = z
+      .object({
+        title: z.string().min(2).max(160).optional(),
+        message: z.string().min(2).max(2000).optional(),
+        priority: z.enum(['normal', 'important', 'urgent']).optional(),
+        targetAudience: z.enum(['all', 'students', 'teachers']).optional(),
+        targetBatchId: z.string().uuid().nullable().optional(),
+        isPinned: z.boolean().optional(),
+        isActive: z.boolean().optional(),
+        expiresAt: z.string().nullable().optional(),
+      })
+      .parse(req.body);
+
+    const existing = await db.query.announcements.findFirst({
+      where: eq(announcements.id, id),
+    });
+    if (!existing) {
+      return res.status(404).json({ error: 'Announcement not found.' });
+    }
+
+    let parsedExpiry;
+    if (body.expiresAt !== undefined) {
+      if (body.expiresAt === null || body.expiresAt === '') {
+        parsedExpiry = null;
+      } else {
+        parsedExpiry = new Date(body.expiresAt);
+        if (Number.isNaN(parsedExpiry.getTime())) {
+          return res.status(400).json({ error: 'Invalid expiry date.' });
+        }
+      }
+    }
+
+    const nextAudience = body.targetAudience ?? existing.targetAudience;
+    const nextBatchId =
+      nextAudience === 'teachers'
+        ? null
+        : body.targetBatchId !== undefined
+          ? body.targetBatchId
+          : existing.targetBatchId;
+
+    const [updated] = await db
+      .update(announcements)
+      .set({
+        ...(body.title !== undefined ? { title: body.title.trim() } : {}),
+        ...(body.message !== undefined ? { message: body.message.trim() } : {}),
+        ...(body.priority !== undefined ? { priority: body.priority } : {}),
+        targetAudience: nextAudience,
+        targetBatchId: nextBatchId,
+        ...(body.isPinned !== undefined ? { isPinned: body.isPinned } : {}),
+        ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
+        ...(parsedExpiry !== undefined ? { expiresAt: parsedExpiry } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(announcements.id, id))
+      .returning();
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_UPDATED_ANNOUNCEMENT',
+      entityType: 'announcement',
+      entityId: id,
+      metadata: body,
+      req,
+    });
+
+    res.json({ announcement: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/announcements/:id', async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const [deleted] = await db
+      .delete(announcements)
+      .where(eq(announcements.id, id))
+      .returning({ id: announcements.id, title: announcements.title });
+
+    if (!deleted) {
+      return res.status(404).json({ error: 'Announcement not found.' });
+    }
+
+    await logAudit({
+      actorId: req.user.id,
+      actorRole: 'admin',
+      action: 'ADMIN_DELETED_ANNOUNCEMENT',
+      entityType: 'announcement',
+      entityId: id,
+      req,
+    });
+
+    res.json({ deleted: true });
   } catch (err) {
     next(err);
   }

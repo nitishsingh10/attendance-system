@@ -4,6 +4,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Calendar,
+  CalendarClock,
   Check,
   ClipboardCheck,
   Eye,
@@ -19,6 +20,7 @@ import { AppShell } from '@/components/AppShell';
 import { LiveQrProjector, ActiveSessionMeta } from '@/components/LiveQrProjector';
 import { AttendanceStatusPill } from '@/components/AttendanceStatusPill';
 import { UltrasonicPayload } from '@/lib/ultrasonicBeacon';
+import { AnnouncementBanner, CampusAnnouncement } from '@/components/AnnouncementBanner';
 
 interface TeacherSubject {
   id: string;
@@ -45,6 +47,23 @@ interface CalendarEvent {
   endTime: string;
   batchSubjectId: string | null;
   classroomId: string | null;
+}
+
+interface AdminScheduledClass {
+  id: string;
+  batchSubjectId: string;
+  batchCode: string;
+  batchName: string;
+  subjectCode: string;
+  subjectName: string;
+  classroomId: string | null;
+  classroomCode: string | null;
+  classroomName: string | null;
+  title: string | null;
+  notes: string | null;
+  startTime: string;
+  endTime: string;
+  status: 'scheduled' | 'rescheduled' | 'cancelled';
 }
 
 interface TeacherSession {
@@ -125,6 +144,8 @@ export default function TeacherDashboardPage() {
   const [subjects, setSubjects] = useState<TeacherSubject[]>([]);
   const [classrooms, setClassrooms] = useState<Classroom[]>([]);
   const [sessions, setSessions] = useState<TeacherSession[]>([]);
+  const [scheduledClasses, setScheduledClasses] = useState<AdminScheduledClass[]>([]);
+  const [announcements, setAnnouncements] = useState<CampusAnnouncement[]>([]);
   const [calendarConnected, setCalendarConnected] = useState(false);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([]);
   const [reviewRecords, setReviewRecords] = useState<ReviewRecord[]>([]);
@@ -173,19 +194,23 @@ export default function TeacherDashboardPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [subRes, roomRes, sessRes, calRes] = await Promise.all([
+      const [subRes, roomRes, sessRes, calRes, schedRes, annRes] = await Promise.all([
         apiFetch<{ subjects: TeacherSubject[] }>('/api/v1/teacher/subjects'),
         apiFetch<{ classrooms: Classroom[] }>('/api/v1/teacher/classrooms'),
         apiFetch<{ sessions: TeacherSession[] }>('/api/v1/teacher/sessions'),
         apiFetch<{ calendarConnected: boolean; events: CalendarEvent[] }>(
           '/api/v1/teacher/calendar/events'
         ),
+        apiFetch<{ schedules: AdminScheduledClass[] }>('/api/v1/teacher/schedules'),
+        apiFetch<{ announcements: CampusAnnouncement[] }>('/api/v1/teacher/announcements'),
       ]);
       setSubjects(subRes.subjects);
       setClassrooms(roomRes.classrooms);
       setSessions(sessRes.sessions);
       setCalendarConnected(calRes.calendarConnected);
       setCalendarEvents(calRes.events);
+      setScheduledClasses(schedRes.schedules || []);
+      setAnnouncements(annRes.announcements || []);
       if (subRes.subjects[0] && !selectedBatchSubjectId) {
         setSelectedBatchSubjectId(subRes.subjects[0].id);
       }
@@ -527,6 +552,8 @@ export default function TeacherDashboardPage() {
         </div>
       )}
 
+      <AnnouncementBanner announcements={announcements} />
+
       {/* TAB 1: Sessions & Live QR */}
       {tab === 'sessions' && (
         <div className="space-y-6">
@@ -607,6 +634,97 @@ export default function TeacherDashboardPage() {
               </button>
             )}
           </div>
+
+          {/* Admin-Scheduled Classes */}
+          {scheduledClasses.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-6">
+              <div className="flex items-center gap-2">
+                <CalendarClock className="h-5 w-5 text-blue-700" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Assigned Timetable ({scheduledClasses.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Classes scheduled by the Administrator. Launch a live QR session in one click.
+                  </p>
+                </div>
+              </div>
+              <div className="mt-4 grid gap-3 md:grid-cols-2">
+                {scheduledClasses.slice(0, 8).map((sc) => (
+                  <div
+                    key={sc.id}
+                    className={`flex items-center justify-between gap-3 rounded-xl border p-3.5 ${
+                      sc.status === 'cancelled'
+                        ? 'border-red-200 bg-red-50/40'
+                        : 'border-slate-200 bg-slate-50/50'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] font-bold uppercase text-blue-700">
+                          {sc.batchCode}
+                        </span>
+                        <span className="rounded bg-slate-200/70 px-2 py-0.5 text-[10px] font-bold uppercase text-slate-700">
+                          {sc.subjectCode}
+                        </span>
+                        {sc.status !== 'scheduled' && (
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                              sc.status === 'cancelled'
+                                ? 'bg-red-100 text-red-700'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {sc.status}
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className={`mt-1 truncate text-sm font-bold text-slate-900 ${
+                          sc.status === 'cancelled' ? 'line-through opacity-60' : ''
+                        }`}
+                      >
+                        {sc.title || sc.subjectName}
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        {new Date(sc.startTime).toLocaleDateString([], {
+                          weekday: 'short',
+                          month: 'short',
+                          day: 'numeric',
+                        })}{' '}
+                        •{' '}
+                        {new Date(sc.startTime).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}{' '}
+                        –{' '}
+                        {new Date(sc.endTime).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}{' '}
+                        • {sc.classroomCode ? `Room ${sc.classroomCode}` : 'Room TBD'}
+                      </p>
+                    </div>
+                    {sc.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          startSession({
+                            batchSubjectId: sc.batchSubjectId,
+                            classroomId: sc.classroomId || null,
+                          })
+                        }
+                        className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        Start QR
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Recent Sessions Table */}
           <div className="rounded-xl border border-slate-200 bg-white p-6">

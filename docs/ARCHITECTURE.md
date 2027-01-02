@@ -65,3 +65,9 @@ Controlled dynamically in Admin (`/admin` -> **ML & RL Training**):
 | Facial Identity | YuNet + SFace cosine similarity | `faceMatched`, `faceConfidence` |
 | Classroom Context | Face-masked spatial color+edge descriptor | `environmentMatched`, `environmentConfidence` |
 | Liveness / PAD | Sharpness, FFT Moiré, glare, temporal flow | `livenessPassed`, `livenessScore`, `livenessChallengeType` |
+
+## 5. Admin Operations: Scheduling, Directory & Broadcasts
+
+- **`scheduled_classes` table**: Stores Admin-created or repeating weekly class timetables bound to `batch_subjects` and optional `classrooms`. Editing start/end times automatically sets `status = 'rescheduled'`, while cancellations preserve the slot visibly as `'cancelled'` in Teacher Web (`/teacher`), Student Web (`/student`), and Mobile Timetable (`schedule.tsx`).
+- **`announcements` table**: Supports `normal`, `important`, and `urgent` priority banners targeted at `all`, `students`, or `teachers` (optionally scoped to a specific `target_batch_id`), with pinning, archiving, and optional expiry timestamps.
+- **Student Directory Control**: Enables Admin to inspect biometric/device readiness, transfer batches, toggle `alternativeVerificationMode`, or suspend student accounts cleanly.

@@ -7,6 +7,7 @@ import { apiFetch, CourseBreakdownItem } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { AppShell } from '@/components/AppShell';
 import { CourseBreakdownCard } from '@/components/CourseBreakdownCard';
+import { AnnouncementBanner, CampusAnnouncement } from '@/components/AnnouncementBanner';
 
 interface StudentDashboardResponse {
   student: {
@@ -44,7 +45,8 @@ interface ScheduleEvent {
   startTime: string;
   endTime: string;
   isAllDay?: boolean;
-  source?: 'faculty_class' | 'student_calendar';
+  source?: 'admin_schedule' | 'faculty_class' | 'student_calendar';
+  scheduleStatus?: 'scheduled' | 'rescheduled' | 'cancelled';
   subjectCode: string | null;
   subjectName: string | null;
   teacherName: string | null;
@@ -58,6 +60,7 @@ export default function StudentDashboardPage() {
   const [tab, setTab] = useState<'courses' | 'schedule'>('courses');
   const [data, setData] = useState<StudentDashboardResponse | null>(null);
   const [schedule, setSchedule] = useState<ScheduleEvent[]>([]);
+  const [announcements, setAnnouncements] = useState<CampusAnnouncement[]>([]);
   const [calendarConnected, setCalendarConnected] = useState(false);
   const [syncingCal, setSyncingCal] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,11 +89,13 @@ export default function StudentDashboardPage() {
       apiFetch<{ calendarConnected: boolean; events: ScheduleEvent[] }>(
         '/api/v1/student/schedule'
       ),
+      apiFetch<{ announcements: CampusAnnouncement[] }>('/api/v1/student/announcements'),
     ])
-      .then(([dash, sched]) => {
+      .then(([dash, sched, ann]) => {
         setData(dash);
         setSchedule(sched.events);
         setCalendarConnected(Boolean(sched.calendarConnected));
+        setAnnouncements(ann.announcements || []);
       })
       .catch((err) => setError(err.message));
   }, [user, loading, router]);
@@ -195,6 +200,8 @@ export default function StudentDashboardPage() {
         </div>
       )}
 
+      <AnnouncementBanner announcements={announcements} />
+
       {tab === 'courses' && (
         <>
           <div className="flex items-center justify-between">
@@ -256,25 +263,56 @@ export default function StudentDashboardPage() {
           ) : (
             <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {schedule.map((ev) => {
-                const isClass = ev.source === 'faculty_class';
+                const isClass =
+                  ev.source === 'faculty_class' || ev.source === 'admin_schedule';
+                const isCancelled = ev.scheduleStatus === 'cancelled';
+                const isRescheduled = ev.scheduleStatus === 'rescheduled';
                 return (
-                  <div key={ev.id} className="rounded-xl border border-slate-200 bg-white p-4">
-                    <span
-                      className={`rounded px-2 py-0.5 text-xs font-semibold ${
-                        isClass
-                          ? 'bg-blue-50 text-blue-700'
-                          : 'bg-indigo-50 text-indigo-700'
+                  <div
+                    key={ev.id}
+                    className={`rounded-xl border p-4 ${
+                      isCancelled
+                        ? 'border-red-200 bg-red-50/40'
+                        : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                          isClass
+                            ? 'bg-blue-50 text-blue-700'
+                            : 'bg-indigo-50 text-indigo-700'
+                        }`}
+                      >
+                        {isClass ? ev.subjectCode || 'CLASS' : 'CALENDAR'}
+                      </span>
+                      {isRescheduled && (
+                        <span className="rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-800">
+                          Rescheduled
+                        </span>
+                      )}
+                      {isCancelled && (
+                        <span className="rounded bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase text-red-700">
+                          Cancelled
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className={`mt-2 text-sm font-semibold text-slate-900 ${
+                        isCancelled ? 'line-through opacity-60' : ''
                       }`}
                     >
-                      {isClass ? ev.subjectCode || 'CLASS' : 'CALENDAR'}
-                    </span>
-                    <p className="mt-2 text-sm font-semibold text-slate-900">{ev.summary}</p>
+                      {ev.summary}
+                    </p>
                     <p className="mt-1 text-xs text-slate-500">
                       {ev.isAllDay
                         ? `${new Date(ev.startTime).toLocaleDateString()} • All day`
                         : `${new Date(ev.startTime).toLocaleString([], {
                             dateStyle: 'medium',
                             timeStyle: 'short',
+                          })} – ${new Date(ev.endTime).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
                           })}`}
                     </p>
                     {(ev.classroomCode || ev.location || ev.teacherName) && (

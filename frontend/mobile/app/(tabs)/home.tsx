@@ -32,16 +32,30 @@ interface DashboardSummary {
   }>;
 }
 
+interface CampusAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  priority: 'normal' | 'important' | 'urgent';
+  isPinned: boolean;
+  createdAt: string;
+}
+
 export default function MobileHomeScreen() {
   const { user, profile, mlSettings, deviceBoundHere, refresh } = useMobileAuth();
   const router = useRouter();
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
+  const [announcements, setAnnouncements] = useState<CampusAnnouncement[]>([]);
   const [refreshing, setRefreshing] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     try {
-      const res = await mobileFetch<DashboardSummary>('/api/v1/student/dashboard');
+      const [res, annRes] = await Promise.all([
+        mobileFetch<DashboardSummary>('/api/v1/student/dashboard'),
+        mobileFetch<{ announcements: CampusAnnouncement[] }>('/api/v1/student/announcements'),
+      ]);
       setSummary(res);
+      setAnnouncements(annRes.announcements || []);
     } catch {
       // Handled gracefully
     }
@@ -137,6 +151,35 @@ export default function MobileHomeScreen() {
             accentColor={faceReady ? Colors.emeraldText : Colors.amberText}
           />
         </View>
+
+        {announcements.length > 0 && (
+          <>
+            <Text style={styles.sectionTitle}>Campus Announcements</Text>
+            <View style={styles.alertsContainer}>
+              {announcements.slice(0, 3).map((ann) => (
+                <AlertBanner
+                  key={ann.id}
+                  icon={
+                    ann.priority === 'urgent'
+                      ? 'alert-circle-outline'
+                      : ann.priority === 'important'
+                        ? 'megaphone-outline'
+                        : 'notifications-outline'
+                  }
+                  iconColor={
+                    ann.priority === 'urgent'
+                      ? Colors.redText
+                      : ann.priority === 'important'
+                        ? Colors.amberText
+                        : Colors.primaryBlue
+                  }
+                  title={ann.title}
+                  subtitle={ann.message}
+                />
+              ))}
+            </View>
+          </>
+        )}
 
         {(!deviceBoundHere || !faceReady || lowAttendanceCourses.length > 0) && (
           <>

@@ -505,3 +505,49 @@ export const mlFeedbackEvents = pgTable(
     index('ml_feedback_created_idx').on(table.createdAt),
   ]
 );
+
+// --- 10. Admin Class Scheduling & Campus Announcements ---
+
+export const scheduledClasses = pgTable(
+  'scheduled_classes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    batchSubjectId: uuid('batch_subject_id')
+      .notNull()
+      .references(() => batchSubjects.id, { onDelete: 'cascade' }),
+    classroomId: uuid('classroom_id').references(() => classrooms.id, { onDelete: 'set null' }),
+    title: text('title'),
+    notes: text('notes'),
+    startTime: timestamp('start_time', { withTimezone: true }).notNull(),
+    endTime: timestamp('end_time', { withTimezone: true }).notNull(),
+    status: text('status').notNull().default('scheduled'), // 'scheduled' | 'rescheduled' | 'cancelled'
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('scheduled_classes_bs_start_idx').on(table.batchSubjectId, table.startTime),
+    index('scheduled_classes_start_idx').on(table.startTime),
+  ]
+);
+
+export const announcements = pgTable(
+  'announcements',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    priority: text('priority').notNull().default('normal'), // 'normal' | 'important' | 'urgent'
+    targetAudience: text('target_audience').notNull().default('all'), // 'all' | 'students' | 'teachers'
+    targetBatchId: uuid('target_batch_id').references(() => batches.id, { onDelete: 'cascade' }),
+    isPinned: boolean('is_pinned').notNull().default(false),
+    isActive: boolean('is_active').notNull().default(true),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('announcements_active_created_idx').on(table.isActive, table.createdAt),
+  ]
+);
